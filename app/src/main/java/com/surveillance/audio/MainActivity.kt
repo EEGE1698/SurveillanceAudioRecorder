@@ -1,0 +1,204 @@
+package com.surveillance.audio
+
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import java.io.File
+import java.net.NetworkInterface
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var tvStatus: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var tvStreamInfo: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var tvStorageInfo: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var btnStart: MaterialButton
+    private lateinit var btnPause: MaterialButton
+    private lateinit var btnStop: MaterialButton
+    private lateinit var btnBookmark: MaterialButton
+    private lateinit var btnHistory: MaterialButton
+    private lateinit var btnSettings: MaterialButton
+    private lateinit var btnSync: MaterialButton
+    private lateinit var toggleSource: MaterialButtonToggleGroup
+    private lateinit var settingsManager: SettingsManager
+    private var isRecording = false
+    private var isPaused = false
+    private val PERMISSIONS = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.BLUETOOTH_CONNECT)
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val status = intent?.getStringExtra("status") ?: return
+            runOnUiThread {
+                when (status) {
+                    "recording" -> { isRecording = true; isPaused = false; updateUIState() }
+                    "paused" -> { isRecording = true; isPaused = true; updateUIState() }
+                    "idle" -> { isRecording = false; isPaused = false; updateUIState() }
+                    "fatal" -> {
+                        val msg = intent.getStringExtra("extra") ?: "致命錯誤"
+                        Toast.makeText(this@MainActivity, "錄音終止: $msg", Toast.LENGTH_LONG).show()
+                        isRecording = false; isPaused = false; updateUIState()
+                    }
+                    "bookmark" -> {
+                        val path = intent.getStringExtra("extra")
+                        Toast.makeText(this@MainActivity, "重點已標記: $path", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        settingsManager = SettingsManager(this)
+        initViews()
+        checkPermissions()
+        requestBatteryOptimization()
+        updateStorageInfo()
+    }
+
+    private fun initViews() {
+        tvStatus = findViewById(R.id.tvStatus); tvStreamInfo = findViewById(R.id.tvStreamInfo)
+        tvStorageInfo = findViewById(R.id.tvStorageInfo)
+        btnStart = findViewById(R.id.btnStart); btnPause = findViewById(R.id.btnPause); btnStop = findViewById(R.id.btnStop)
+        btnBookmark = findViewById(R.id.btnBookmark); btnHistory = findViewById(R.id.btnHistory)
+        btnSettings = findViewById(R.id.btnSettings); btnSync = findViewById(R.id.btnSync)
+        toggleSource = findViewById(R.id.toggleSource)
+
+        btnStart.setOnClickListener { startRecording() }
+        btnPause.setOnClickListener { togglePauseResume() }
+        btnStop.setOnClickListener { stopRecording() }
+        btnBookmark.setOnClickListener { triggerBookmark() }
+        btnHistory.setOnClickListener { startActivity(Intent(this, RecordHistoryActivity::class.java)) }
+        btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        btnSync.setOnClickListener { syncAll() }
+
+        toggleSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val source = when (checkedId) {
+                R.id.btnSourceBluetooth -> AudioRouteManager.AudioSource.BLUETOOTH_SCO
+                R.id.btnSourceWired -> AudioRouteManager.AudioSource.WIRED_HEADSET
+                else -> AudioRouteManager.AudioSource.BUILTIN_MIC
+            }
+            if (isRecording) startService(Intent(this, AudioRecorderService::class.java).apply {
+                action = AudioRecorderService.ACTION_SWITCH_ROUTE
+                putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
+            })
+        }
+        updateUIState()
+    }
+
+    private fun startRecording() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.FOREGROUND_SERVICE_MICROPHONE) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.FOREGROUND_SERVICE_MICROPHONE), 101); return
+            }
+        }
+        val source = when (toggleSource.checkedButtonId) {
+            R.id.btnSourceBluetooth -> AudioRouteManager.AudioSource.BLUETOOTH_SCO
+            R.id.btnSourceWired -> AudioRouteManager.AudioSource.WIRED_HEADSET
+            else -> AudioRouteManager.AudioSource.BUILTIN_MIC
+        }
+        startForegroundService(Intent(this, AudioRecorderService::class.java).apply {
+            action = AudioRecorderService.ACTION_START
+            putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
+        })
+    }
+
+    private fun togglePauseResume() {
+        startService(Intent(this, AudioRecorderService::class.java).apply {
+            action = if (isPaused) AudioRecorderService.ACTION_RESUME else AudioRecorderService.ACTION_PAUSE
+        })
+    }
+
+    private fun stopRecording() { startService(Intent(this, AudioRecorderService::class.java).apply { action = AudioRecorderService.ACTION_STOP }) }
+    private fun triggerBookmark() { startService(Intent(this, AudioRecorderService::class.java).apply { action = AudioRecorderService.ACTION_BOOKMARK }) }
+
+    private fun syncAll() {
+        val dir = getExternalFilesDir("recordings") ?: return
+        val files = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
+        files.forEach { AudioUploadWorker.enqueue(this, it) }
+        Toast.makeText(this, "已同步 ${files.size} 個檔案", Toast.LENGTH_SHORT).show()
+        updateStorageInfo()
+    }
+
+    private fun updateUIState() {
+        if (isRecording) {
+            btnStart.visibility = MaterialButton.GONE; btnPause.visibility = MaterialButton.VISIBLE; btnStop.visibility = MaterialButton.VISIBLE; btnBookmark.isEnabled = true
+            if (isPaused) {
+                tvStatus.text = "已暫停"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.purple_200))
+                btnPause.text = "繼續"; btnPause.setIconResource(android.R.drawable.ic_media_play)
+                tvStreamInfo.text = "串流：暫停中"
+            } else {
+                tvStatus.text = "錄音中"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.red))
+                btnPause.text = "暫停"; btnPause.setIconResource(android.R.drawable.ic_media_pause)
+                tvStreamInfo.text = "串流：http://${getLocalIpAddress()}:8080/live.aac"
+            }
+        } else {
+            btnStart.visibility = MaterialButton.VISIBLE; btnPause.visibility = MaterialButton.GONE; btnStop.visibility = MaterialButton.GONE; btnBookmark.isEnabled = false
+            tvStatus.text = "待命"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.green))
+            tvStreamInfo.text = "串流：未啟動"
+        }
+    }
+
+    private fun updateStorageInfo() {
+        val dir = getExternalFilesDir("recordings")
+        val files = dir?.listFiles { _, n -> n.endsWith(".aac") || n.endsWith(".wav") }
+        val total = files?.sumOf { it.length() } ?: 0
+        tvStorageInfo.text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files?.size ?: 0)
+    }
+
+    private fun getLocalIpAddress(): String {
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces.hasMoreElements()) {
+                val addrs = interfaces.nextElement().inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (!addr.isLoopbackAddress && addr.address.size == 4) return addr.hostAddress ?: "127.0.0.1"
+                }
+            }
+        } catch (_: Exception) {}
+        return "127.0.0.1"
+    }
+
+    private fun checkPermissions() {
+        val missing = PERMISSIONS.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
+    }
+
+    private fun requestBatteryOptimization() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:$packageName") })
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume(); updateStorageInfo()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED), RECEIVER_NOT_EXPORTED)
+        } else { registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED)) }
+    }
+
+    override fun onPause() { super.onPause(); unregisterReceiver(statusReceiver) }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (grantResults.any { it != PackageManager.PERMISSION_GRANTED }) Toast.makeText(this, "需要權限才能錄音", Toast.LENGTH_LONG).show()
+    }
+}

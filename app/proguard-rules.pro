@@ -1,0 +1,2 @@
+# ProGuard
+-keepattributes *Annotation*
