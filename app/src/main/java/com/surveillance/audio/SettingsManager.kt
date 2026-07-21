@@ -1,13 +1,48 @@
 package com.surveillance.audio
+
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
+
 class SettingsManager(context: Context) {
     private val p: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
-    var sampleRate: Int get() = p.getString("sample_rate","44100")?.toInt()?:44100 set(v)=p.edit().putString("sample_rate",v.toString()).apply()
-    var bitrate: Int get() = p.getString("bitrate","128000")?.toInt()?:128000 set(v)=p.edit().putString("bitrate",v.toString()).apply()
-    var segmentDurationMinutes: Int get() = p.getString("segment_duration","10")?.toInt()?:10 set(v)=p.edit().putString("segment_duration",v.toString()).apply()
-    var isMono: Boolean get() = p.getBoolean("mono",true) set(v)=p.edit().putBoolean("mono",v).apply()
-    var cloudBackupEnabled: Boolean get() = p.getBoolean("cloud_backup",true) set(v)=p.edit().putBoolean("cloud_backup",v).apply()
-    var autoStartOnBoot: Boolean get() = p.getBoolean("auto_start",false) set(v)=p.edit().putBoolean("auto_start",v).apply()
+
+    var sampleRate: Int
+        get() = p.getString("sample_rate", "44100")?.toIntOrNull() ?: 44100
+        set(v) = p.edit().putString("sample_rate", v.toString()).apply()
+
+    var bitrate: Int
+        get() = p.getString("bitrate", "128000")?.toIntOrNull() ?: 128000
+        set(v) = p.edit().putString("bitrate", v.toString()).apply()
+
+    var segmentDurationMinutes: Int
+        get() = p.getString("segment_duration", "10")?.toIntOrNull() ?: 10
+        set(v) = p.edit().putString("segment_duration", v.toString()).apply()
+
+    var isMono: Boolean
+        get() = p.getBoolean("mono", true)
+        set(v) = p.edit().putBoolean("mono", v).apply()
+
+    var cloudBackupEnabled: Boolean
+        get() = p.getBoolean("cloud_backup", true)
+        set(v) = p.edit().putBoolean("cloud_backup", v).apply()
+
+    var autoStartOnBoot: Boolean
+        get() = p.getBoolean("auto_start", false)
+        set(v) = p.edit().putBoolean("auto_start", v).apply()
+
+    /** SAF 備份資料夾 URI（persistable permission）。null = 尚未設定。 */
+    var backupFolderUri: String?
+        get() = p.getString("backup_folder_uri", null)
+        set(v) = p.edit().putString("backup_folder_uri", v).apply()
+
+    /** 本地最大儲存 MB，超過時從最舊刪起。0 = 不限制。 */
+    var maxStorageMb: Int
+        get() = p.getString("max_storage_mb", "2048")?.toIntOrNull() ?: 2048
+        set(v) = p.edit().putString("max_storage_mb", v.toString()).apply()
+
+    /** 自動刪除超過 N 天的錄音。0 = 不刪除。 */
+    var autoDeleteDays: Int
+        get() = p.getString("auto_delete_days", "30")?.toIntOrNull() ?: 30
+        set(v) = p.edit().putString("auto_delete_days", v.toString()).apply()
 }

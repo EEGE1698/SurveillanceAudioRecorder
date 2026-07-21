@@ -70,6 +70,7 @@ class AudioRecorderService : Service() {
             ACTION_PAUSE -> pauseRecording()
             ACTION_RESUME -> resumeRecording()
             ACTION_BOOKMARK -> triggerBookmark()
+            ACTION_INTERRUPT -> { if (isRecording.get()) { Log.w(TAG, "中斷指令：切斷分段"); chunkedRecorder.forceRotateChunk() } }
             ACTION_SWITCH_ROUTE -> {
                 val ordinal = intent.getIntExtra(EXTRA_AUDIO_SOURCE, 0)
                 chunkedRecorder.switchAudioRoute(AudioRouteManager.AudioSource.values()[ordinal])
@@ -83,6 +84,7 @@ class AudioRecorderService : Service() {
         wakeLock?.acquire(10 * 60 * 60 * 1000L)
         val dir = getExternalFilesDir("recordings") ?: return
         dir.mkdirs()
+        try { StorageManager(this).runRetentionPolicy() } catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
         streamingServer = AudioStreamingServer(8080)
         startForeground(NOTIFICATION_ID, buildNotification())
         val sourceOrdinal = intent?.getIntExtra(EXTRA_AUDIO_SOURCE, -1) ?: -1
@@ -138,7 +140,17 @@ class AudioRecorderService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-    override fun onDestroy() { super.onDestroy(); unregisterReceiver(statusReceiver); if (isRecording.get()) stopRecording() }
+    override fun onDestroy() {
+        super.onDestroy()
+        try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+        if (isRecording.get()) stopRecording()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        // App 從最近工作清單滑掉：確保錄音安全落地
+        if (isRecording.get()) { Log.w(TAG, "工作被移除，緊急停止"); stopRecording() }
+    }
 
     companion object {
         const val ACTION_START = "com.surveillance.audio.START"

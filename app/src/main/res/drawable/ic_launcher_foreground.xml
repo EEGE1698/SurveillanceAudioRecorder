@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- mic body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,40 m-9,0 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0 M54,31 L54,31 C58.97,31 63,35.03 63,40 L63,52 C63,56.97 58.97,61 54,61 C49.03,61 45,56.97 45,52 L45,40 C45,35.03 49.03,31 54,31 Z"/>
+    <!-- mic arc + stand -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M68,52 L64,52 C64,57.52 59.52,62 54,62 C48.48,62 44,57.52 44,52 L40,52 C40,58.83 45.11,64.44 51.5,65.36 L51.5,71 L48,71 L48,75 L60,75 L60,71 L56.5,71 L56.5,65.36 C62.89,64.44 68,58.83 68,52 Z"/>
+</vector>

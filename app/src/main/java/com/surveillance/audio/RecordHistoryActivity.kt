@@ -28,7 +28,17 @@ class RecordHistoryActivity : AppCompatActivity() {
         val files = dir.listFiles { _, n -> n.endsWith(".aac") || n.endsWith(".wav") }?.sortedByDescending { it.lastModified() } ?: emptyList()
         adapter.submitList(files)
     }
-    private fun playFile(file: File) { startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(android.net.Uri.fromFile(file), "audio/aac"); flags = Intent.FLAG_ACTIVITY_NEW_TASK }) }
+    private fun playFile(file: File) {
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "audio/aac")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (e: Exception) {
+            Toast.makeText(this, "無法播放: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
     private fun transcribeFile(file: File) { Toast.makeText(this, "已排入 STT: ${file.name}", Toast.LENGTH_SHORT).show() }
     private fun uploadFile(file: File) { AudioUploadWorker.enqueue(this, file); Toast.makeText(this, "已排入上傳: ${file.name}", Toast.LENGTH_SHORT).show() }
     private fun syncAllPending() { val dir = getExternalFilesDir("recordings") ?: return; val files = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray(); files.forEach { AudioUploadWorker.enqueue(this, it) }; Toast.makeText(this, "已同步 ${files.size} 個檔案", Toast.LENGTH_SHORT).show() }

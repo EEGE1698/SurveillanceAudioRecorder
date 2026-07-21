@@ -1,15 +1,70 @@
 <?xml version="1.0" encoding="utf-8"?>
-<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto">
-<PreferenceCategory android:title="音質設定">
-<ListPreference android:key="sample_rate" android:title="採樣率" android:summary="選擇錄音採樣率" android:entries="@array/sample_rate_entries" android:entryValues="@array/sample_rate_values" android:defaultValue="44100" app:useSimpleSummaryProvider="true"/>
-<ListPreference android:key="bitrate" android:title="位元率" android:summary="選擇壓縮位元率" android:entries="@array/bitrate_entries" android:entryValues="@array/bitrate_values" android:defaultValue="128000" app:useSimpleSummaryProvider="true"/>
-<SwitchPreferenceCompat android:key="mono" android:title="單聲道" android:summary="開啟可節省一半空間" android:defaultValue="true"/>
-</PreferenceCategory>
-<PreferenceCategory android:title="錄製設定">
-<ListPreference android:key="segment_duration" android:title="分段時長" android:summary="每個錄音檔案的最大長度" android:entries="@array/segment_entries" android:entryValues="@array/segment_values" android:defaultValue="10" app:useSimpleSummaryProvider="true"/>
-</PreferenceCategory>
-<PreferenceCategory android:title="雲端與自動化">
-<SwitchPreferenceCompat android:key="cloud_backup" android:title="WiFi 雲端備份" android:summary="連接 WiFi 時自動上傳" android:defaultValue="true"/>
-<SwitchPreferenceCompat android:key="auto_start" android:title="開機自動啟動" android:summary="裝置重啟後自動開始錄音" android:defaultValue="false"/>
-</PreferenceCategory>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory android:title="音質設定">
+        <ListPreference
+            android:key="sample_rate"
+            android:title="採樣率"
+            android:entries="@array/sample_rate_entries"
+            android:entryValues="@array/sample_rate_values"
+            android:defaultValue="44100"
+            app:useSimpleSummaryProvider="true"/>
+        <ListPreference
+            android:key="bitrate"
+            android:title="位元率（壓縮品質）"
+            android:entries="@array/bitrate_entries"
+            android:entryValues="@array/bitrate_values"
+            android:defaultValue="128000"
+            app:useSimpleSummaryProvider="true"/>
+        <SwitchPreferenceCompat
+            android:key="mono"
+            android:title="單聲道"
+            android:summary="開啟可節省一半空間"
+            android:defaultValue="true"/>
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="錄製設定">
+        <ListPreference
+            android:key="segment_duration"
+            android:title="分段時長（斷點大小）"
+            android:entries="@array/segment_entries"
+            android:entryValues="@array/segment_values"
+            android:defaultValue="10"
+            app:useSimpleSummaryProvider="true"/>
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="儲存管理">
+        <ListPreference
+            android:key="max_storage_mb"
+            android:title="本地儲存上限"
+            android:entries="@array/storage_entries"
+            android:entryValues="@array/storage_values"
+            android:defaultValue="2048"
+            app:useSimpleSummaryProvider="true"/>
+        <ListPreference
+            android:key="auto_delete_days"
+            android:title="自動刪除天數"
+            android:entries="@array/delete_days_entries"
+            android:entryValues="@array/delete_days_values"
+            android:defaultValue="30"
+            app:useSimpleSummaryProvider="true"/>
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="雲端與自動化">
+        <SwitchPreferenceCompat
+            android:key="cloud_backup"
+            android:title="WiFi 雲端備份"
+            android:summary="連接 WiFi 時自動上傳到指定資料夾"
+            android:defaultValue="true"/>
+        <Preference
+            android:key="backup_folder"
+            android:title="選擇備份資料夾"
+            android:summary="點擊選擇 Google Drive／OneDrive／本機資料夾"/>
+        <SwitchPreferenceCompat
+            android:key="auto_start"
+            android:title="開機自動啟動"
+            android:summary="裝置重啟後自動開始錄音"
+            android:defaultValue="false"/>
+    </PreferenceCategory>
 </PreferenceScreen>
