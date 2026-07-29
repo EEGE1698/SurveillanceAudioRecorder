@@ -35,7 +35,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsManager: SettingsManager
     private var isRecording = false
     private var isPaused = false
-    private val PERMISSIONS = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.BLUETOOTH_CONNECT)
+    /** 依系統版本組合權限：對該版本不存在的權限提出請求，部分客製 ROM 行為異常。 */
+    private val PERMISSIONS: Array<String> = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        add(Manifest.permission.READ_PHONE_STATE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(Manifest.permission.BLUETOOTH_CONNECT)
+    }.toTypedArray()
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -184,7 +190,7 @@ class MainActivity : AppCompatActivity() {
         if (!settingsManager.streamingEnabled) return "串流：未啟用（可於進階設定開啟）"
         val token = settingsManager.streamingToken
             ?: return "串流：啟動中..."
-        return "串流：http://${getLocalIpAddress()}:${AudioRecorderService.STREAM_PORT}/live.aac?token=$token"
+        return "區網串流：http://${getLocalIpAddress()}:${settingsManager.streamingPort}/live.aac?token=$token"
     }
 
     /**

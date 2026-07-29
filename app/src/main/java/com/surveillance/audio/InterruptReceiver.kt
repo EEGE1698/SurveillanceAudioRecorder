@@ -3,11 +3,12 @@ package com.surveillance.audio
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.telephony.TelephonyManager
 import android.util.Log
 
 /**
- * 監聽來電與低電量，通知 Service 立即切斷目前分段（確保已錄內容落地）。
+ * 監聽低電量，通知 Service 立即切斷目前分段（確保已錄內容落地）。
+ * 來電偵測已改由 AudioRecorderService 動態註冊 TelephonyCallback 處理，
+ * 不再依賴靜態隱式廣播。
  *
  * 注意：這裡改用 sendBroadcast 而非 startService。
  * Android 8.0 起背景啟動 Service 受限（IllegalStateException），
@@ -19,14 +20,6 @@ class InterruptReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            "android.intent.action.PHONE_STATE" -> {
-                val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
-                if (state == TelephonyManager.EXTRA_STATE_RINGING ||
-                    state == TelephonyManager.EXTRA_STATE_OFFHOOK) {
-                    Log.d(TAG, "來電中斷，切斷分段")
-                    sendInterrupt(context)
-                }
-            }
             Intent.ACTION_BATTERY_LOW -> {
                 Log.d(TAG, "低電量，切斷分段")
                 sendInterrupt(context)

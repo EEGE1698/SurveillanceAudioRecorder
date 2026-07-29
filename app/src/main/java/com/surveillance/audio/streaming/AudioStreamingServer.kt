@@ -9,6 +9,7 @@ import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 區網即時串流（AAC/ADTS over HTTP chunked）。
@@ -22,7 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
  * 注意：HTTP 明文傳輸，token 與音訊在區網內可被監聽。
  * 這是區網便利性與安全性的取捨，請勿在公共 WiFi 開啟串流。
  */
-class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
+class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
 
     private val clients = ConcurrentHashMap<PipedOutputStream, ClientStreamer>()
 
@@ -31,8 +32,11 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
 
     init {
         start(SOCKET_READ_TIMEOUT, false)
-        Log.d(TAG, "串流伺服器啟動於 port $port（已啟用 token 驗證）")
+        Log.d(TAG, "串流伺服器啟動於 port ${listeningPort}（已啟用 token 驗證）")
     }
+
+    /** 實際綁定的埠（要求 0 時由系統指派）。 */
+    val port: Int get() = listeningPort
 
     override fun serve(session: IHTTPSession): Response {
         if (session.uri != "/live.aac") {
@@ -105,10 +109,10 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
             capacity = CHANNEL_CAPACITY,
             onBufferOverflow = BufferOverflow.DROP_OLDEST
         )
-        private val scope = CoroutineScope(Dispatchers.IO)
-        private var closed = false
+        private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        private val closed = AtomicBoolean(false)
 
-        private val job = scope.launch {
+        init { scope.launch {
             try {
                 for (frame in channel) {
                     try {
@@ -121,11 +125,11 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
             } finally {
                 close()
             }
-        }
+        } }
 
+        /** 可能同時由寫入協程的 finally 與外部 shutdown 呼叫，需原子化。 */
         fun close() {
-            if (closed) return
-            closed = true
+            if (!closed.compareAndSet(false, true)) return
             channel.close()
             try { outputStream.close() } catch (_: Exception) {}
             onDisconnect(this)
@@ -135,6 +139,20 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
 
     companion object {
         private const val TAG = "AudioStreamingServer"
+
+        /**
+         * 依序嘗試偏好埠，全部被佔用時退回系統指派的任意可用埠，
+         * 避免因 8080 被其他 App 佔用而導致串流完全無法啟動。
+         */
+        fun create(preferredPorts: IntArray = intArrayOf(8080, 8081, 8090)): AudioStreamingServer {
+            for (p in preferredPorts) {
+                try { return AudioStreamingServer(p) }
+                catch (e: Exception) { Log.w(TAG, "port $p 無法使用，改試下一個") }
+            }
+            Log.w(TAG, "偏好埠皆被佔用，改用系統指派")
+            return AudioStreamingServer(0)
+        }
+
         private const val PIPE_BUFFER_SIZE = 256 * 1024
         private const val CHANNEL_CAPACITY = 512
         private const val MAX_CLIENTS = 4

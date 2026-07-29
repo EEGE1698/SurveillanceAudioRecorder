@@ -5,24 +5,30 @@ import kotlin.math.min
 /**
  * 環形 PCM 緩衝區，用於 Bookmark 的 pre-roll 回溯。
  *
- * 鎖策略（重點）：dumpTo() 只在鎖內做記憶體快照後立即釋放鎖，
- * 編碼動作一律在鎖外執行。若在鎖內直接編碼數百 MB／數百毫秒，
- * 會卡住錄音執行緒的 write()，造成 AudioRecord native 層 overrun 丟幀
- * （這種丟幀不會出現在 App log 裡，極難排查）。
+ * 鎖策略：耗時的編碼一律在鎖外進行，鎖內只做 arraycopy。
+ * 若在鎖內編碼數百 MB／數百毫秒，會卡住錄音執行緒的 write()，
+ * 造成 AudioRecord native 層 overrun 丟幀（不會出現在 App log，極難排查）。
+ *
+ * 單調寫入計數（`written`）讓呼叫端能以「標記」為基準取回
+ * 快照之後新寫入的資料，用來補上 pre-roll 編碼期間產生的落差。
  */
 class CircularPcmBuffer(private val capacityBytes: Int) {
     private val buffer = ByteArray(capacityBytes)
     private var head = 0
     private var size = 0
+    private var written = 0L      // 累計寫入位元組數，單調遞增
     private val lock = Any()
 
-    fun write(data: ByteArray, length: Int) {
+    /**
+     * @param afterWrite 在仍持有鎖時執行，讓呼叫端能把自己的樣本計數器
+     *                   與緩衝區內容原子地一起推進（避免標記與內容錯位）。
+     */
+    fun write(data: ByteArray, length: Int, afterWrite: (() -> Unit)? = null) {
         if (length <= 0) return
         synchronized(lock) {
             var srcOffset = 0
             var len = length
-            // 單次寫入超過總容量時，只保留最後 capacityBytes
-            if (len > capacityBytes) {
+            if (len > capacityBytes) {            // 單次超過總容量時只留最後一段
                 srcOffset = len - capacityBytes
                 len = capacityBytes
             }
@@ -35,6 +41,8 @@ class CircularPcmBuffer(private val capacityBytes: Int) {
             }
             head = (head + len) % capacityBytes
             size = min(size + len, capacityBytes)
+            written += length
+            afterWrite?.invoke()
         }
     }
 
@@ -42,35 +50,67 @@ class CircularPcmBuffer(private val capacityBytes: Int) {
 
     fun currentSize(): Int = synchronized(lock) { size }
 
+    /** 目前累計寫入量，可作為後續 `copySince` 的基準標記。 */
+    fun currentMark(): Long = synchronized(lock) { written }
+
+    /** 快照結果：連續的 PCM 內容，以及對應的寫入標記。 */
+    class Snapshot(val data: ByteArray, val mark: Long)
+
+    /** 取得目前完整內容的快照（鎖內只做複製）。 */
+    fun snapshot(): Snapshot? = synchronized(lock) { snapshotLocked() }
+
+    /** 取得 `mark` 之後新寫入的資料量（位元組）。 */
+    fun pendingSince(mark: Long): Int = synchronized(lock) { pendingSinceLocked(mark) }
+
+    /** 取得 `mark` 之後新寫入的資料（鎖內只做複製）。 */
+    fun copySince(mark: Long): Snapshot? = synchronized(lock) { copySinceLocked(mark) }
+
     /**
-     * 取出目前緩衝內容並交給 sink 處理。
-     * 快照在鎖內完成（純 arraycopy，微秒等級），sink 在鎖外呼叫。
-     * sink 收到的是一段連續、已依時間順序排好的 PCM。
+     * 原子交接：在同一把鎖內取出剩餘落差並執行 `block`。
      *
-     * @param sink (buffer, offset, length, ptsUs) -> Unit
+     * 用於 Bookmark 啟用的最後一步——必須保證「取出最後一段落差」與
+     * 「啟用即時編碼器」之間，錄音迴圈沒有機會寫入新資料，
+     * 否則會出現順序錯亂或內容遺漏。
+     * 呼叫端須確保 `block` 執行時間極短（落差已先經多輪追趕收斂到極小）。
      */
-    fun dumpTo(sink: (ByteArray, Int, Int, Long) -> Unit) {
-        val snapshot: ByteArray
-        val snapshotSize: Int
+    fun <T> handoffSince(mark: Long, block: (Snapshot?) -> T): T =
+        synchronized(lock) { block(copySinceLocked(mark)) }
 
-        synchronized(lock) {
-            if (size == 0) return
-            snapshotSize = size
-            snapshot = ByteArray(snapshotSize)
-            val tail = if (size == capacityBytes) head else 0
+    // ── 以下皆須在持有鎖時呼叫 ──
 
-            if (size < capacityBytes) {
-                // 尚未填滿：資料在 [0, size)
-                System.arraycopy(buffer, 0, snapshot, 0, snapshotSize)
-            } else {
-                // 已填滿並環繞：先 [tail, capacity)，再 [0, head)
-                val firstLen = capacityBytes - tail
-                System.arraycopy(buffer, tail, snapshot, 0, firstLen)
-                if (head > 0) System.arraycopy(buffer, 0, snapshot, firstLen, head)
-            }
+    private fun snapshotLocked(): Snapshot? {
+        if (size == 0) return null
+        val out = ByteArray(size)
+        val tail = if (size == capacityBytes) head else 0
+        if (size < capacityBytes) {
+            System.arraycopy(buffer, 0, out, 0, size)
+        } else {
+            val firstLen = capacityBytes - tail
+            System.arraycopy(buffer, tail, out, 0, firstLen)
+            if (head > 0) System.arraycopy(buffer, 0, out, firstLen, head)
         }
+        return Snapshot(out, written)
+    }
 
-        // 鎖已釋放，耗時的編碼在這裡進行
-        sink(snapshot, 0, snapshotSize, 0L)
+    private fun pendingSinceLocked(mark: Long): Int {
+        val diff = written - mark
+        if (diff <= 0) return 0
+        return min(diff, capacityBytes.toLong()).toInt()
+    }
+
+    private fun copySinceLocked(mark: Long): Snapshot? {
+        val len = pendingSinceLocked(mark)
+        if (len == 0) return null
+        val out = ByteArray(len)
+        // 最新 len 個位元組結束於 head（不含），往回推 len
+        val start = ((head - len) % capacityBytes + capacityBytes) % capacityBytes
+        if (start + len <= capacityBytes) {
+            System.arraycopy(buffer, start, out, 0, len)
+        } else {
+            val firstLen = capacityBytes - start
+            System.arraycopy(buffer, start, out, 0, firstLen)
+            System.arraycopy(buffer, 0, out, firstLen, len - firstLen)
+        }
+        return Snapshot(out, written)
     }
 }

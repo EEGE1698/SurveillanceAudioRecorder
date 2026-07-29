@@ -128,14 +128,24 @@ class AacAudioEncoder(
         val codec = mediaCodec
         try {
             if (codec != null) {
-                val idx = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                if (idx >= 0) {
-                    codec.getInputBuffer(idx)?.clear()
-                    codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                // EOS 必須盡力送出：送不出去的話，codec 內部緩衝的最後幾幀
+                // 永遠不會輸出，檔尾會被截斷。這裡用較長逾時多次嘗試。
+                var eosSent = false
+                for (attempt in 0 until MAX_EOS_SEND_ATTEMPTS) {
+                    val idx = codec.dequeueInputBuffer(EOS_INPUT_TIMEOUT_US)
+                    if (idx >= 0) {
+                        codec.getInputBuffer(idx)?.clear()
+                        codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        eosSent = true
+                        break
+                    }
+                    // 取不到 input buffer 通常是輸出塞住，先排空再試
+                    drainOutput(endOfStream = false)
+                }
+                if (eosSent) {
                     drainOutput(endOfStream = true)
                 } else {
-                    // 送不出 EOS 就不要等 EOS 旗標（否則會空轉），只排空現有輸出
-                    Log.w(TAG, "無法送出 EOS，改為排空現有輸出")
+                    Log.w(TAG, "多次嘗試後仍無法送出 EOS，檔尾可能少數幀，僅排空現有輸出")
                     drainOutput(endOfStream = false)
                 }
                 codec.stop()
@@ -246,6 +256,9 @@ class AacAudioEncoder(
         private const val EOS_TIMEOUT_US = 100_000L
         /** EOS 最多等 10 × 100ms = 1 秒 */
         private const val MAX_EOS_WAIT = 10
+        /** 送出 EOS 的嘗試次數與單次逾時 */
+        private const val MAX_EOS_SEND_ATTEMPTS = 5
+        private const val EOS_INPUT_TIMEOUT_US = 100_000L
         /** input buffer 連續取不到的容忍次數 */
         private const val MAX_STARVED_RETRIES = 50
     }

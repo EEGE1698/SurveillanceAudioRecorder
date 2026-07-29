@@ -395,6 +395,71 @@ NanoHTTPD 的 API（`IHTTPSession.getParameters()`、`Status.UNAUTHORIZED`、
 
 ---
 
+## 第七輪修正（本次）
+
+### Bookmark pre-roll 與即時軌之間會遺失數秒音訊（本輪最嚴重）
+原本流程是：快照 → 編碼 pre-roll → 設定 `bookmarkStartSamples` 與啟用即時軌。
+但編碼 3 分鐘 pre-roll（15–33MB）在硬體編碼器上約需 1–4 秒，
+**這段期間的音訊既不在快照裡、也還沒被即時軌接手，直接消失**。
+對「標記重點時刻」這個功能而言，剛好丟掉的就是使用者按下按鈕當下那幾秒。
+→ 三段式修正：
+1. `CircularPcmBuffer` 新增單調寫入計數，快照時一併回傳標記
+2. 多輪追趕：每輪把「標記之後新寫入的資料」編掉，落差每輪大幅收斂
+   （3 分鐘 → 數秒 → 數十毫秒 → 可忽略）
+3. 原子交接：落差小於 16KB 後，在緩衝區鎖內同時完成「取出最後一段」與
+   「啟用即時軌」，確保兩者之間錄音迴圈無法插入新資料
+同時把 `totalSamples += samplesInRead` 移進緩衝區鎖內，
+讓標記與樣本計數原子對齊，不會錯位。
+
+### rotate 時過早把舊檔標記為可用
+`publishActiveFiles()` 排在 `oldEncoder.stop()` **之前**，
+於是 MediaCodec 還在寫尾端資料時，UI 就認定該檔可播放／可上傳。
+→ 調換順序：先停 encoder（檔案 flush 並關閉）才更新活動清單。
+
+### START_STICKY 重啟後無法自癒
+系統殺掉服務再重建時 `intent` 為 null，原邏輯直接 `stopSelf()`，永遠不會恢復。
+→ 以 SharedPreferences 持久化錄音狀態，重啟時嘗試自動恢復；
+Android 14 對麥克風型前台服務有 while-in-use 限制、背景恢復可能被拒，
+故失敗時改發通知提醒使用者，而非靜默失效。
+
+### 來電偵測改為動態註冊
+靜態 Manifest receiver 接收 `PHONE_STATE` 在新版 Android 上的可靠性
+隨版本與廠商而異。→ 改由服務執行中動態註冊
+`TelephonyCallback`（API 31+）／`PhoneStateListener`（以下），行為明確。
+Manifest 移除靜態 `<action PHONE_STATE>`，`InterruptReceiver` 只保留低電量，
+並收緊為 `exported="false"`。
+
+### 其他
+- **EOS 送不出導致檔尾截斷**：改為以較長逾時嘗試 5 次，中間穿插排空輸出。
+- **上傳永久性錯誤無限重試**：`SecurityException`（SAF 授權被撤銷）與
+  `IllegalArgumentException` 改回傳 `failure()`，不再反覆喚醒裝置耗電。
+- **AudioRecord 釋放**：抽出 `safeReleaseAudioRecord()`，先確認
+  `recordingState` 才 stop，並保證參考被清空。
+- **串流 port 8080 被佔用**：改為依序嘗試 8080/8081/8090，全被佔用則由系統指派，
+  實際埠透過設定回傳給 UI 顯示。
+- **ClientStreamer 雙重關閉競態**：`closed` 改為 `AtomicBoolean`。
+- **通知加上 `FOREGROUND_SERVICE_IMMEDIATE`**（API 31+ 立即顯示）。
+- **WakeLock 逾時 10 小時 → 15 分鐘**（心跳每分鐘續約，縮小異常時的耗電窗口）。
+- **權限依系統版本分組**、移除已無作用的 `requestLegacyExternalStorage`。
+
+### 經查證後「未修正」的項目
+- **AudioRecord 路由綁定競態**：`initAudioRecord()` 本來就會呼叫
+  `applyPreferredDevice()`，且來源取自 `routeManager.getCurrentSource()`
+  （`switchRoute(null, …)` 已先設好），`ERROR_DEAD_OBJECT` 重建亦走同一路徑。
+  診斷不成立。
+- **原始碼編碼損毀**：實測 31 個檔案皆為合法 UTF-8、14 個 XML 格式合法、
+  中文字串完全可讀。該報告看到的應是傳遞過程中損毀的副本。
+- **`stopLocked()` codec 競態**：所有 codec 操作（`start`/`encode`/`stop`）
+  皆在同一把 `codecLock` 內，不存在並發存取。
+- **`dumpTo` 在鎖內配置大陣列**：僅在觸發 Bookmark 時發生一次，
+  鎖內只做 arraycopy（毫秒級）。改為預先配置會使記憶體占用翻倍，得不償失。
+- **靜音偵測／客戶端逾時／flush 批次**：屬功能需求而非缺陷；
+  其中建議的逾時邏輯每次 broadcast 都會更新活動時間，實際上永遠不會逾時。
+
+最終編譯：**17 個原始檔、零錯誤、零警告、79 個 class。**
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

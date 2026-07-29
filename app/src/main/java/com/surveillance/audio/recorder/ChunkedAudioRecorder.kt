@@ -144,8 +144,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                             delay(backoffMs)
                             backoffMs = minOf(backoffMs * 2, 30000L)
                             retryCount++
-                            try { audioRecord?.stop() } catch (_: Exception) {}
-                            try { audioRecord?.release() } catch (_: Exception) {}
+                            safeReleaseAudioRecord()
                             try {
                                 initAudioRecord(routeManager?.getCurrentSource())
                                 audioRecord?.startRecording()
@@ -175,8 +174,9 @@ class ChunkedAudioRecorder(private val context: Context) {
                         val ptsUs = relSamples * 1_000_000L / sampleRate
                         be.encode(buffer, 0, read, ptsUs)
                     }
-                    bookmarkBuffer.write(buffer, read)
-                    totalSamples += samplesInRead
+                    // totalSamples 在緩衝區鎖內推進：Bookmark 取快照時才能
+                    // 原子地讀到與內容完全對應的樣本數，不會錯位。
+                    bookmarkBuffer.write(buffer, read) { totalSamples += samplesInRead }
 
                     if (shouldRotate.compareAndSet(true, false) && !isPaused) {
                         rotateMutex.withLock { rotateEncoderInternal() }
@@ -245,6 +245,20 @@ class ChunkedAudioRecorder(private val context: Context) {
 
     fun getAudioRecord(): AudioRecord? = audioRecord
 
+    /**
+     * 安全釋放 AudioRecord：先確認確實在錄音才 stop，並保證參考被清空。
+     * 若不清空，後續清理會對已釋放的物件再次操作。
+     */
+    private fun safeReleaseAudioRecord() {
+        audioRecord?.let { record ->
+            try {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+            } catch (e: Exception) { Log.w(TAG, "AudioRecord 停止失敗", e) }
+            try { record.release() } catch (e: Exception) { Log.w(TAG, "AudioRecord 釋放失敗", e) }
+        }
+        audioRecord = null
+    }
+
     fun pause() {
         if (!isRunning.get() || isPaused) return
         isPaused = true
@@ -298,51 +312,77 @@ class ChunkedAudioRecorder(private val context: Context) {
 
         scope.launch {
             var ok = false
+            var encoder: AacAudioEncoder? = null
             try {
-                val newEncoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file)
-                newEncoder.start()
+                encoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file)
+                encoder.start()
+                val enc = encoder
 
-                // 快照在鎖內、編碼在鎖外；此處整段都在背景協程
-                var dumped = 0L
-                bookmarkBuffer.dumpTo { buf, off, len, pts ->
-                    newEncoder.encode(buf, off, len, pts)
-                    dumped += len / bytesPerSample
+                var encodedSamples = 0L
+                fun ptsUs() = encodedSamples * 1_000_000L / settings.sampleRate
+
+                // 第一段：pre-roll 快照。鎖內只複製，編碼在鎖外。
+                val snap = bookmarkBuffer.snapshot()
+                var mark = snap?.mark ?: bookmarkBuffer.currentMark()
+                if (snap != null) {
+                    enc.encode(snap.data, 0, snap.data.size, ptsUs())
+                    encodedSamples += snap.data.size / bytesPerSample
                 }
 
-                rotateMutex.withLock {
-                    bookmarkPreRollSamples = dumped
+                // 追趕：編碼 pre-roll（可能長達數 MB）期間錄音仍在繼續，
+                // 那段音訊既不在快照裡、也還沒被即時軌收到。
+                // 逐輪把落差編掉；每一輪落差都會大幅縮小，很快收斂到可忽略。
+                repeat(MAX_CATCHUP_PASSES) {
+                    if (bookmarkBuffer.pendingSince(mark) <= HANDOFF_THRESHOLD_BYTES) return@repeat
+                    val delta = bookmarkBuffer.copySince(mark) ?: return@repeat
+                    mark = delta.mark
+                    enc.encode(delta.data, 0, delta.data.size, ptsUs())
+                    encodedSamples += delta.data.size / bytesPerSample
+                }
+
+                // 原子交接：在緩衝區鎖內取出最後一小段落差並同時啟用即時軌，
+                // 確保這兩件事之間錄音迴圈沒有機會寫入新資料（不漏、不亂序）。
+                // 此時落差已收斂到 HANDOFF_THRESHOLD_BYTES 以下，持鎖時間極短。
+                bookmarkBuffer.handoffSince(mark) { tail ->
+                    if (tail != null) {
+                        enc.encode(tail.data, 0, tail.data.size, ptsUs())
+                        encodedSamples += tail.data.size / bytesPerSample
+                    }
+                    bookmarkPreRollSamples = encodedSamples
                     bookmarkStartSamples = totalSamples
                     bookmarkFile = file
-                    bookmarkEncoder = newEncoder   // 之後由錄音迴圈持續餵入
-                    publishActiveFiles()
+                    bookmarkEncoder = enc
                 }
+                publishActiveFiles()
 
                 bookmarkJob = scope.launch {
                     try {
                         delay(POST_ROLL_SECONDS * 1000L)
                     } finally {
                         rotateMutex.withLock {
-                            val enc = bookmarkEncoder
-                            val f = bookmarkFile
+                            val e2 = bookmarkEncoder
+                            val f2 = bookmarkFile
                             bookmarkEncoder = null
                             bookmarkFile = null
+                            try { e2?.stop() } catch (_: Exception) {}
                             publishActiveFiles()
-                            try { enc?.stop() } catch (_: Exception) {}
-                            f?.let { enqueueIfValid(it) }
+                            f2?.let { enqueueIfValid(it) }
                         }
                         bookmarkBusy.set(false)
                     }
                 }
 
                 ok = true
-                Log.i(TAG, "Bookmark 已觸發: ${file.name} (pre-roll $dumped samples)")
+                Log.i(TAG, "Bookmark 已觸發: ${file.name} (pre-roll $encodedSamples samples)")
                 onResult(file)
             } catch (e: Exception) {
                 Log.e(TAG, "Bookmark 觸發失敗", e)
-                rotateMutex.withLock { bookmarkEncoder = null; bookmarkFile = null }
+                try { encoder?.stop() } catch (_: Exception) {}
+                bookmarkEncoder = null
+                bookmarkFile = null
                 onResult(null)
             } finally {
-                // 成功時由 bookmarkJob 的 finally 負責解鎖旗標
+                // 成功時改由 bookmarkJob 的 finally 負責解鎖旗標
                 if (!ok) bookmarkBusy.set(false)
             }
         }
@@ -386,8 +426,11 @@ class ChunkedAudioRecorder(private val context: Context) {
         currentEncoderStartSamples = totalSamples
         chunkIndex++
 
-        publishActiveFiles()
+        // 順序很重要：必須等舊 encoder 完全停止（檔案已 flush 並關閉）
+        // 才把舊檔從「錄製中」清單移除。若先移除，UI 會在 MediaCodec
+        // 仍在寫尾端資料時就認定該檔可用，播放或上傳會拿到不完整的 AAC。
         try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止異常", e) }
+        publishActiveFiles()
         oldFile?.let { enqueueIfValid(it) }
     }
 
@@ -421,9 +464,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             bookmarkFile = null
             bookmarkBusy.set(false)
 
-            try { audioRecord?.stop() } catch (_: Exception) {}
-            try { audioRecord?.release() } catch (_: Exception) {}
-            audioRecord = null
+            safeReleaseAudioRecord()
             streamingServer = null
             try { settings.activeRecordingPaths = emptySet() } catch (_: Exception) {}
         } finally {
@@ -455,6 +496,10 @@ class ChunkedAudioRecorder(private val context: Context) {
         private const val PRE_ROLL_SECONDS = 180   // 前 3 分鐘
         private const val POST_ROLL_SECONDS = 420  // 後 7 分鐘
         private const val MAX_RETRY = 5
+        /** Bookmark 追趕輪數上限 */
+        private const val MAX_CATCHUP_PASSES = 4
+        /** 落差小於此值即進行原子交接（持鎖編碼此量極快） */
+        private const val HANDOFF_THRESHOLD_BYTES = 16 * 1024
         private const val MAX_READ_ERRORS = 50
         private const val READ_ERROR_BACKOFF_MS = 50L
     }

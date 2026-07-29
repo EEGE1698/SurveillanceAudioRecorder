@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")  // PhoneStateListener 為 API 31 以下的必要相容路徑
+
 package com.surveillance.audio
 
 import android.app.Notification
@@ -8,6 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -30,6 +35,8 @@ class AudioRecorderService : Service() {
     private val heartbeatCounter = AtomicLong(0)
     private var lastHeartbeatTime = 0L
     private var receiversRegistered = false
+    private var telephonyManager: TelephonyManager? = null
+    private var telephonyCallback: Any? = null
 
     /**
      * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
@@ -102,15 +109,25 @@ class AudioRecorderService : Service() {
             registerReceiver(appReceiver, appFilter)
         }
         receiversRegistered = true
+        registerCallStateListener()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // START_STICKY 重啟時 intent 為 null：此時服務既未進前台也不在錄音，
         // 放著會變成一個空掛在背景的 Service，直接收掉。
         if (intent?.action == null) {
+            // 系統以 START_STICKY 重啟服務時 intent 為 null。
+            // 若上次是在錄音中被殺掉，嘗試自動恢復；否則收掉空掛的服務。
             if (!isRecording.get()) {
-                Log.i(TAG, "無動作的重啟，停止服務")
-                stopSelf()
+                if (wasRecordingPersisted()) {
+                    Log.i(TAG, "服務曾在錄音中被系統終止，嘗試自動恢復")
+                    startRecording(null)
+                    // startRecording 失敗時自身會還原狀態並 stopSelf
+                    if (!isRecording.get()) notifyRecoveryFailed()
+                } else {
+                    Log.i(TAG, "無動作的重啟，停止服務")
+                    stopSelf()
+                }
             }
             return START_STICKY
         }
@@ -173,7 +190,7 @@ class AudioRecorderService : Service() {
             Log.i(TAG, "串流未啟用（可於設定開啟）")
             null
         } else try {
-            AudioStreamingServer(STREAM_PORT).also { settings.streamingToken = it.token }
+            AudioStreamingServer.create().also { settings.streamingToken = it.token; settings.streamingPort = it.port }
         } catch (e: Exception) {
             Log.e(TAG, "串流伺服器啟動失敗，僅錄音不串流", e)
             settings.streamingToken = null
@@ -193,6 +210,7 @@ class AudioRecorderService : Service() {
         audioRouteManager.audioRecordProvider = { chunkedRecorder.getAudioRecord() }
         audioRouteManager.startMonitoring()
 
+        persistRecordingState(true)
         CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
         startHeartbeat()
         broadcastStatus("recording")
@@ -203,6 +221,96 @@ class AudioRecorderService : Service() {
      * 進入前台。targetSdk 34 起，具 foregroundServiceType 的服務應以
      * 明確型別呼叫 startForeground，避免 MissingForegroundServiceTypeException。
      */
+    /**
+     * 動態註冊通話狀態監聽。
+     *
+     * 不使用 Manifest 靜態 receiver 接收 PHONE_STATE：靜態隱式廣播在新版
+     * Android 上的可靠性隨版本與廠商而異，而服務執行中動態註冊的
+     * TelephonyCallback / PhoneStateListener 行為明確且不受該限制影響。
+     * 需要 READ_PHONE_STATE 執行期權限；未授權時僅記錄，不影響錄音。
+     */
+    private fun registerCallStateListener() {
+        try {
+            val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+            telephonyManager = tm
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                    override fun onCallStateChanged(state: Int) = handleCallState(state)
+                }
+                telephonyCallback = cb
+                tm.registerTelephonyCallback(mainExecutor, cb)
+            } else {
+                @Suppress("DEPRECATION")
+                val listener = object : PhoneStateListener() {
+                    @Deprecated("Deprecated in Java")
+                    override fun onCallStateChanged(state: Int, phoneNumber: String?) = handleCallState(state)
+                }
+                telephonyCallback = listener
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+            }
+            Log.i(TAG, "通話狀態監聽已註冊")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "缺少 READ_PHONE_STATE，來電不會自動切斷分段", e)
+        } catch (e: Exception) {
+            Log.e(TAG, "註冊通話狀態監聽失敗", e)
+        }
+    }
+
+    private fun handleCallState(state: Int) {
+        if (state == TelephonyManager.CALL_STATE_RINGING ||
+            state == TelephonyManager.CALL_STATE_OFFHOOK) {
+            if (isRecording.get()) {
+                Log.w(TAG, "偵測到通話，切斷目前分段")
+                chunkedRecorder.forceRotateChunk()
+            }
+        }
+    }
+
+    private fun unregisterCallStateListener() {
+        try {
+            val tm = telephonyManager ?: return
+            val cb = telephonyCallback
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cb is TelephonyCallback) {
+                tm.unregisterTelephonyCallback(cb)
+            } else if (cb is PhoneStateListener) {
+                @Suppress("DEPRECATION")
+                tm.listen(cb, PhoneStateListener.LISTEN_NONE)
+            }
+        } catch (e: Exception) { Log.e(TAG, "取消通話狀態監聽失敗", e) }
+        telephonyCallback = null
+        telephonyManager = null
+    }
+
+    private fun wasRecordingPersisted(): Boolean =
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WAS_RECORDING, false)
+
+    private fun persistRecordingState(active: Boolean) {
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_WAS_RECORDING, active).apply()
+    }
+
+    /**
+     * 自動恢復失敗時提示使用者。
+     * Android 14 對麥克風型前台服務有 while-in-use 限制，
+     * 背景恢復可能直接被系統拒絕，此時不應靜默失敗。
+     */
+    private fun notifyRecoveryFailed() {
+        try {
+            val pi = PendingIntent.getActivity(
+                this, 2, Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
+                .setContentTitle("錄音已中斷")
+                .setContentText("系統終止了錄音服務且無法自動恢復，請點此重新開始")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pi).setAutoCancel(true).build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                .notify(RECOVERY_NOTIFICATION_ID, n)
+        } catch (e: Exception) { Log.e(TAG, "恢復失敗通知發送失敗", e) }
+    }
+
     private fun enterForeground(): Boolean {
         return try {
             val notification = buildNotification()
@@ -256,6 +364,7 @@ class AudioRecorderService : Service() {
     private fun stopRecording() {
         if (!isRecording.getAndSet(false)) return
         Log.i(TAG, "Service 停止")
+        persistRecordingState(false)
         heartbeatJob?.cancel()
         audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
@@ -279,6 +388,7 @@ class AudioRecorderService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentTitle("監聽錄音進行中").setContentText("背景錄音與即時串流運作中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
@@ -288,6 +398,7 @@ class AudioRecorderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
         super.onDestroy()
+        unregisterCallStateListener()
         if (receiversRegistered) {
             // 一個實例對應一次反註冊，數量嚴格相符
             try { unregisterReceiver(systemReceiver) } catch (_: Exception) {}
@@ -314,9 +425,14 @@ class AudioRecorderService : Service() {
         const val ACTION_STATUS_CHANGED = "com.surveillance.audio.STATUS_CHANGED"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
         private const val NOTIFICATION_ID = 1001
-        const val STREAM_PORT = 8080
-        /** WakeLock 逾時長度；heartbeat 每分鐘檢查並續期 */
-        private const val WAKELOCK_TIMEOUT_MS = 10 * 60 * 60 * 1000L
+        /**
+         * WakeLock 逾時。心跳每分鐘續約，故不需設得很長；
+         * 設短一點可縮小「服務異常死亡但程序仍在」時的耗電窗口。
+         */
+        private const val WAKELOCK_TIMEOUT_MS = 15 * 60 * 1000L
+        private const val STATE_PREFS = "recorder_state"
+        private const val KEY_WAS_RECORDING = "was_recording"
+        private const val RECOVERY_NOTIFICATION_ID = 3002
         private const val TAG = "AudioRecorderService"
     }
 }

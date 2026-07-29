@@ -41,6 +41,11 @@ class SettingsManager(context: Context) {
         get() = p.getString("streaming_token", null)
         set(v) = p.edit().putString("streaming_token", v).apply()
 
+    /** 串流實際綁定的埠（偏好埠被佔用時可能不是 8080）。 */
+    var streamingPort: Int
+        get() = p.getInt("streaming_port", 8080)
+        set(v) = p.edit().putInt("streaming_port", v).apply()
+
     /** SAF 備份資料夾 URI（persistable permission）。null = 尚未設定。 */
     var backupFolderUri: String?
         get() = p.getString("backup_folder_uri", null)

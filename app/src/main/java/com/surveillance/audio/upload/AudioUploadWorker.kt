@@ -91,6 +91,16 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
 
                 Log.d(TAG, "備份成功: ${file.name} ($written bytes)")
                 Result.success()
+            } catch (e: SecurityException) {
+                // SAF 授權已被使用者撤銷：重試永遠不會成功，
+                // 繼續 retry 只會反覆喚醒裝置浪費電量。
+                Log.e(TAG, "備份資料夾授權已失效，請重新選擇資料夾", e)
+                try { partFile?.delete() } catch (_: Exception) {}
+                Result.failure()
+            } catch (e: IllegalArgumentException) {
+                Log.e(TAG, "備份目標 URI 無效，需重新設定", e)
+                try { partFile?.delete() } catch (_: Exception) {}
+                Result.failure()
             } catch (e: Exception) {
                 Log.e(TAG, "備份失敗: ${file.name}", e)
                 try { partFile?.delete() } catch (_: Exception) {}
