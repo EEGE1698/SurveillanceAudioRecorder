@@ -23,10 +23,24 @@ import java.util.concurrent.TimeUnit
  * 這讓中途被取消（例如 ExistingWorkPolicy.REPLACE 取代了進行中的同名工作）
  * 或網路中斷時，雲端上只會留下一個 `.part` 殘檔，
  * 永遠不會出現「檔名正確但內容不完整」的假成功備份。
+ *
+ * 關於空間檢查：這裡刻意「不」在複製前用 StatFs 預檢。
+ * 備份目標是 SAF 樹狀 URI，可能是 Google Drive／OneDrive 等雲端供應者，
+ * 其 `uri.path`（形如 `/tree/primary%3ADownload`）並非真實檔案系統路徑，
+ * StatFs 會直接拋例外，預檢等於沒做卻給人已檢查的錯覺。
+ * 實際的保護來自「長度驗證 + 原子替換」：空間不足造成的截斷寫入
+ * 會在長度比對時被攔下，暫存檔刪除後重試，正式檔名永遠不會被污染。
+ * 另以 runAttemptCount 設重試上限，避免持續性失敗無限重試耗電。
  */
 class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        // 持續性失敗（例如目標空間長期不足）不該無限重試，
+        // 每次重試都會喚醒裝置並重新複製整個檔案。
+        if (runAttemptCount >= MAX_ATTEMPTS) {
+            Log.e(TAG, "已重試 $runAttemptCount 次仍失敗，放棄：${inputData.getString(KEY_FILE_PATH)}")
+            return Result.failure()
+        }
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()
         val file = File(filePath)
         if (!file.exists() || file.length() == 0L) return Result.success()
@@ -69,11 +83,18 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 partFile = dir.createFile("application/octet-stream", file.name + PART_SUFFIX)
                     ?: return@withContext Result.retry()
 
-                applicationContext.contentResolver.openOutputStream(partFile.uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out, COPY_BUFFER) }
-                } ?: return@withContext Result.retry()
+                try {
+                    applicationContext.contentResolver.openOutputStream(partFile.uri)?.use { out ->
+                        file.inputStream().use { input -> input.copyTo(out, COPY_BUFFER) }
+                    } ?: return@withContext Result.retry()
+                } catch (e: java.io.IOException) {
+                    // 目標空間不足會在此處拋出。不做事前 StatFs 檢查的原因見類別註解。
+                    Log.e(TAG, "寫入失敗（可能是目標空間不足）：${e.message}")
+                    partFile.delete()
+                    return@withContext Result.retry()
+                }
 
-                // 寫入後驗證長度
+                // 寫入後驗證長度：空間不足導致的截斷會在這裡被攔下
                 val written = partFile.length()
                 if (written != expectedLength) {
                     Log.e(TAG, "長度不符（預期 $expectedLength，實得 $written），刪除暫存檔重試")
@@ -114,6 +135,8 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         private const val TAG = "AudioUploadWorker"
         private const val PART_SUFFIX = ".part"
         private const val COPY_BUFFER = 64 * 1024
+        /** 重試上限，超過即放棄（避免持續性失敗無限喚醒裝置） */
+        private const val MAX_ATTEMPTS = 8
 
         fun enqueue(context: Context, file: File) {
             val constraints = Constraints.Builder()

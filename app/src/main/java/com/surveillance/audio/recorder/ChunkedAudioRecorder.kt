@@ -343,15 +343,32 @@ class ChunkedAudioRecorder(private val context: Context) {
                 // 原子交接：在緩衝區鎖內取出最後一小段落差並同時啟用即時軌，
                 // 確保這兩件事之間錄音迴圈沒有機會寫入新資料（不漏、不亂序）。
                 // 此時落差已收斂到 HANDOFF_THRESHOLD_BYTES 以下，持鎖時間極短。
-                bookmarkBuffer.handoffSince(mark) { tail ->
-                    if (tail != null) {
-                        enc.encode(tail.data, 0, tail.data.size, ptsUs())
-                        encodedSamples += tail.data.size / bytesPerSample
+                // 注意：這裡刻意「不」把整段快照與編碼包進 rotateMutex——
+                // 編碼 pre-roll 可能耗時數秒，持鎖那麼久會卡住 pause() 與分段輪替。
+                // 需要防護的其實只有「啟用」這個瞬間與並行 stop() 的競爭，
+                // 因此在鎖內重新確認 isRunning，未在錄音就不啟用。
+                val activated = bookmarkBuffer.handoffSince(mark) { tail ->
+                    if (!isRunning.get()) {
+                        false   // 期間已停止錄音，放棄啟用
+                    } else {
+                        if (tail != null) {
+                            enc.encode(tail.data, 0, tail.data.size, ptsUs())
+                            encodedSamples += tail.data.size / bytesPerSample
+                        }
+                        bookmarkPreRollSamples = encodedSamples
+                        bookmarkStartSamples = totalSamples
+                        bookmarkFile = file
+                        bookmarkEncoder = enc
+                        true
                     }
-                    bookmarkPreRollSamples = encodedSamples
-                    bookmarkStartSamples = totalSamples
-                    bookmarkFile = file
-                    bookmarkEncoder = enc
+                }
+
+                if (!activated) {
+                    Log.w(TAG, "啟用前錄音已停止，收尾 Bookmark: ${file.name}")
+                    try { enc.stop() } catch (_: Exception) {}
+                    enqueueIfValid(file)
+                    onResult(null)
+                    return@launch      // ok 仍為 false，由 finally 釋放 bookmarkBusy
                 }
                 publishActiveFiles()
 

@@ -460,6 +460,64 @@ Manifest 移除靜態 `<action PHONE_STATE>`，`InterruptReceiver` 只保留低�
 
 ---
 
+## 第八輪修正（本次）
+
+### 客戶端卡住偵測：量測對象的修正
+被建議的作法是在 `broadcast()` 內更新每個客戶端的 `lastActive`，
+但 `broadcast()` 是伺服器主動推送，不論對方有沒有在收都會執行，
+`lastActive` 永遠是「剛剛」——**該邏輯寫出來永遠不會逾時**。
+
+真正要偵測的失效情境是**半開連線**（WiFi 斷線但無 FIN/RST）：
+pipe 填滿 256KB 後 `outputStream.write()` 會無限期阻塞且不拋例外，
+該客戶端持續佔用 MAX_CLIENTS 名額，四個死連線就能讓正常使用者連不進來。
+
+→ 改為量測「是否有一筆寫入卡著沒返回」：
+寫入前記錄 `writeStartedAt`，返回後歸零；看門狗每 5 秒檢查，
+只在 `writeStartedAt != 0` 且超過 15 秒時判定失效。
+如此**閒置期間（例如暫停錄音沒有幀）不會誤判**。
+
+另一個關鍵：`withTimeout` 無法中斷阻塞中的 IO，協程取消不會打斷 `write()`。
+因此看門狗必須直接 `close()` 該串流，讓阻塞中的 `write()` 拋出例外，
+寫入協程才會真正退出。
+
+### 客戶端共用 CoroutineScope
+改為所有 ClientStreamer 共用 `clientScope`，個別取消靠各自的 Job，
+`shutdown()` 可一次收掉全部。
+
+### Bookmark 啟用與並行 stop 的競態
+`handoffSince` 的 callback 設定狀態時未防護並行的 `stop()`／`cleanup()`，
+可能造成 encoder 被啟用後永遠不會停止、檔案卡在「錄製中」清單。
+→ 在鎖內重新確認 `isRunning`，未在錄音就不啟用並自行收尾。
+
+**未採用建議的修法**：該建議是把快照與編碼整段包進 `rotateMutex`，
+這會重新引入第三輪修掉的問題——編碼 pre-roll 可能耗時數秒，
+持鎖那麼久會卡住 `pause()` 與分段輪替。需要保護的只有「啟用」那一瞬間。
+
+### 上傳：重試上限與空間不足處理
+以 `runAttemptCount` 設 8 次上限，避免持續性失敗無限喚醒裝置。
+複製區塊補上 `IOException` 捕捉與診斷訊息。
+
+**未採用 StatFs 預檢**：備份目標是 SAF 樹狀 URI，可能是 Google Drive／
+OneDrive 等雲端供應者，其 `uri.path`（形如 `/tree/primary%3ADownload`）
+並非真實檔案系統路徑，`StatFs` 會直接拋例外——建議的程式碼在 catch 中
+回傳 `true`，等於預檢完全沒作用卻給人已檢查的錯覺。
+實際保護來自既有的「長度驗證 + 原子替換」：空間不足造成的截斷寫入
+會在長度比對時被攔下，暫存檔刪除後重試，正式檔名永遠不會被污染。
+
+### 經實測後未採用的項目
+- **`return@repeat` 會丟失後續資料**：實測 `repeat(5) { if(i==1) return@repeat }`
+  走訪結果為 `[0,2,3,4]`——`return@repeat` 等同 `continue` 而非 `break`，
+  後續迭代照常執行；且最終 `handoffSince` 本來就會收走所有剩餘資料。
+- **`chunkScratch` 頻繁重新分配**：實測 10 萬幀（含 256kbps 立體聲情境）
+  重新配置次數為 **0**。AAC 輸出幀約 300–1500 bytes，
+  而 `INITIAL_SCRATCH_SIZE` 為 8192，有 5–27 倍餘裕。
+  另註：建議的計算式以「20ms PCM 位元組數」推算，但 `chunkScratch` 存放的是
+  **編碼後的 AAC 輸出**而非 PCM 輸入，單位對不上。
+
+最終編譯：**17 個原始檔、零錯誤、零警告、77 個 class。**
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

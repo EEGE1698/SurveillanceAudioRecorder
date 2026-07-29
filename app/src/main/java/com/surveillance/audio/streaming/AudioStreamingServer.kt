@@ -14,36 +14,46 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 區網即時串流（AAC/ADTS over HTTP chunked）。
  *
- * 存取控制：
- * 此服務會綁定所有網路介面，同一個 WiFi 下的任何裝置都連得到。
- * 錄音內容屬高度敏感資料，因此要求隨機 token 才能取得串流：
- *   http://<手機IP>:8080/live.aac?token=<token>
- * token 於每次啟動重新產生，服務停止即失效。
+ * 存取控制：需隨機 token，每次啟動重新產生。
+ *   http://<手機IP>:<port>/live.aac?token=<token>
+ * 注意 HTTP 為明文，token 與音訊在區網內可被監聽，勿在公共 WiFi 使用。
  *
- * 注意：HTTP 明文傳輸，token 與音訊在區網內可被監聽。
- * 這是區網便利性與安全性的取捨，請勿在公共 WiFi 開啟串流。
+ * 卡住偵測（重要設計說明）：
+ * 判斷客戶端是否失效，不能用「最後一次 broadcast 時間」——
+ * broadcast 是伺服器主動推送，不論對方有沒有在收都會執行，永遠是「剛剛」。
+ * 真正的失效情境是半開連線（WiFi 斷線但無 FIN/RST）：
+ * pipe 填滿後 `write()` 會無限期阻塞且不拋例外，該客戶端持續佔用名額。
+ * 因此改為量測「是否有一筆寫入卡著沒返回」：
+ * 寫入前記錄 `writeStartedAt`，返回後歸零；看門狗只在有進行中的寫入
+ * 且超過門檻時才判定卡住——閒置（例如暫停錄音）不會誤判。
+ *
+ * 另外，協程取消無法中斷阻塞中的 IO，所以看門狗必須直接 close() 該串流，
+ * 讓阻塞中的 write() 拋出例外，寫入協程才會真正退出。
  */
 class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
 
     private val clients = ConcurrentHashMap<PipedOutputStream, ClientStreamer>()
 
-    /** 本次啟動的存取權杖 */
-    val token: String = generateToken()
+    /** 所有客戶端共用一個 scope，集中管理生命週期；個別取消靠各自的 Job。 */
+    private val clientScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    init {
-        start(SOCKET_READ_TIMEOUT, false)
-        Log.d(TAG, "串流伺服器啟動於 port ${listeningPort}（已啟用 token 驗證）")
-    }
+    val token: String = generateToken()
 
     /** 實際綁定的埠（要求 0 時由系統指派）。 */
     val port: Int get() = listeningPort
+
+    private val watchdog: Job
+
+    init {
+        start(SOCKET_READ_TIMEOUT, false)
+        watchdog = startStallWatchdog()
+        Log.d(TAG, "串流伺服器啟動於 port $listeningPort（token 驗證已啟用）")
+    }
 
     override fun serve(session: IHTTPSession): Response {
         if (session.uri != "/live.aac") {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
         }
-
-        // ── 存取控制 ──
         val provided = session.parameters["token"]?.firstOrNull()
         if (provided == null || !constantTimeEquals(provided, token)) {
             Log.w(TAG, "拒絕未授權的串流請求")
@@ -57,11 +67,10 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
         return try {
             val pipedInput = PipedInputStream(PIPE_BUFFER_SIZE)
             val pipedOutput = PipedOutputStream(pipedInput)
-            val streamer = ClientStreamer(pipedOutput) { clients.remove(it.outputStream) }
+            val streamer = ClientStreamer(pipedOutput, clientScope) { clients.remove(it.outputStream) }
             clients[pipedOutput] = streamer
             Log.i(TAG, "新客戶端連線，目前 ${clients.size} 個")
             newChunkedResponse(Response.Status.OK, "audio/aac", pipedInput).apply {
-                // 不再開放任意跨來源存取
                 addHeader("Cache-Control", "no-store")
                 addHeader("X-Content-Type-Options", "nosniff")
                 addHeader("Connection", "close")
@@ -78,14 +87,35 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
         clients.values.forEach { it.channel.trySend(data) }
     }
 
+    /**
+     * 看門狗：定期檢查是否有客戶端的寫入卡住太久，有的話強制斷開。
+     * 只看「進行中的寫入」，不看發送時間，故不會在閒置時誤判。
+     */
+    private fun startStallWatchdog(): Job = clientScope.launch {
+        while (isActive) {
+            delay(WATCHDOG_INTERVAL_MS)
+            val now = System.currentTimeMillis()
+            clients.values.toList().forEach { c ->
+                val started = c.writeStartedAt
+                if (started != 0L && now - started > WRITE_STALL_TIMEOUT_MS) {
+                    Log.w(TAG, "客戶端寫入卡住逾 ${WRITE_STALL_TIMEOUT_MS}ms，強制斷開")
+                    // 必須 close 才能解除阻塞中的 write()，光取消協程沒有用
+                    c.close()
+                }
+            }
+        }
+    }
+
     fun shutdown() {
         try { stop() } catch (_: Exception) {}
+        watchdog.cancel()
         clients.values.toList().forEach { it.close() }
         clients.clear()
+        clientScope.cancel()
         Log.d(TAG, "串流伺服器已關閉")
     }
 
-    /** 避免以字串比較時間差推測 token */
+    /** 避免以字串比較的時間差推測 token */
     private fun constantTimeEquals(a: String, b: String): Boolean {
         if (a.length != b.length) return false
         var diff = 0
@@ -101,48 +131,63 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
 
     private class ClientStreamer(
         val outputStream: PipedOutputStream,
+        sharedScope: CoroutineScope,
         private val onDisconnect: (ClientStreamer) -> Unit
     ) {
-        // 元素為完整 ADTS 幀；溢位丟整幀，不破壞幀邊界，
+        // 每個元素都是完整 ADTS 幀，溢位丟整幀不破壞幀邊界，
         // 客戶端解碼器會在下一個 0xFFF 同步字重新同步。
         val channel = Channel<ByteArray>(
             capacity = CHANNEL_CAPACITY,
             onBufferOverflow = BufferOverflow.DROP_OLDEST
         )
-        private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+        /** 進行中的寫入起始時間；0 表示目前沒有寫入在進行。 */
+        @Volatile var writeStartedAt: Long = 0L
+            private set
+
         private val closed = AtomicBoolean(false)
 
-        init { scope.launch {
+        private val job = sharedScope.launch {
             try {
                 for (frame in channel) {
+                    writeStartedAt = System.currentTimeMillis()
                     try {
                         outputStream.write(frame)
                         outputStream.flush()
                     } catch (e: Exception) {
-                        break   // 客戶端斷線屬正常情況
+                        break   // 客戶端斷線或被看門狗關閉，屬正常路徑
+                    } finally {
+                        writeStartedAt = 0L
                     }
                 }
             } finally {
                 close()
             }
-        } }
+        }
 
-        /** 可能同時由寫入協程的 finally 與外部 shutdown 呼叫，需原子化。 */
+        /** 可能同時由寫入協程的 finally、看門狗與 shutdown 呼叫，需原子化。 */
         fun close() {
             if (!closed.compareAndSet(false, true)) return
             channel.close()
+            // 先關串流解除可能阻塞中的 write()，再取消協程
             try { outputStream.close() } catch (_: Exception) {}
+            job.cancel()
             onDisconnect(this)
-            scope.cancel()
         }
     }
 
     companion object {
         private const val TAG = "AudioStreamingServer"
+        private const val PIPE_BUFFER_SIZE = 256 * 1024
+        private const val CHANNEL_CAPACITY = 512
+        private const val MAX_CLIENTS = 4
+        private const val WATCHDOG_INTERVAL_MS = 5_000L
+        /** 單筆寫入卡超過此時間即視為連線失效 */
+        private const val WRITE_STALL_TIMEOUT_MS = 15_000L
 
         /**
          * 依序嘗試偏好埠，全部被佔用時退回系統指派的任意可用埠，
-         * 避免因 8080 被其他 App 佔用而導致串流完全無法啟動。
+         * 避免因 8080 被佔用導致串流完全無法啟動。
          */
         fun create(preferredPorts: IntArray = intArrayOf(8080, 8081, 8090)): AudioStreamingServer {
             for (p in preferredPorts) {
@@ -152,9 +197,5 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
             Log.w(TAG, "偏好埠皆被佔用，改用系統指派")
             return AudioStreamingServer(0)
         }
-
-        private const val PIPE_BUFFER_SIZE = 256 * 1024
-        private const val CHANNEL_CAPACITY = 512
-        private const val MAX_CLIENTS = 4
     }
 }
