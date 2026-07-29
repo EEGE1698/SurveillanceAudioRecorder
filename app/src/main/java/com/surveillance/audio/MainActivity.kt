@@ -16,6 +16,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.surveillance.audio.upload.AudioUploadWorker
 import com.google.android.material.button.MaterialButtonToggleGroup
 import java.net.NetworkInterface
 
@@ -163,11 +164,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 統計儲存用量。listFiles() 與逐檔 length() 都是磁碟 I/O，
+     * 檔案累積到數百個時在主執行緒做會造成畫面卡頓，故移到背景執行緒，
+     * 完成後再回主執行緒更新 UI。
+     */
     private fun updateStorageInfo() {
         val dir = getExternalFilesDir("recordings")
-        val files = dir?.listFiles { _, n -> n.endsWith(".aac") || n.endsWith(".wav") }
-        val total = files?.sumOf { it.length() } ?: 0
-        tvStorageInfo.text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files?.size ?: 0)
+        Thread {
+            val files = dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
+            val total = files.sumOf { it.length() }
+            val text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files.size)
+            runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
+        }.start()
     }
 
     /**

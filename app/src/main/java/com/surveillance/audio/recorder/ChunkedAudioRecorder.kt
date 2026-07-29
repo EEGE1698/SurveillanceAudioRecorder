@@ -343,6 +343,10 @@ class ChunkedAudioRecorder(private val context: Context) {
     /** 呼叫端必須已持有 rotateMutex。 */
     private suspend fun rotateEncoderInternal() {
         val dir = recordingsDir ?: return
+        // 取得鎖之後重新確認狀態：pause() 與錄音迴圈的 rotate 可能同時競逐此鎖，
+        // 若 pause 先取得鎖並關閉 encoder，這裡不再檢查就會又開一個檔案，
+        // 產生一個暫停期間完全沒有資料、卻仍被排入上傳的空檔。
+        if (!isRunning.get() || isPaused) return
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val newFile = File(dir, "REC_${timestamp}_${chunkIndex}.aac")
         val newEncoder = AacAudioEncoder(

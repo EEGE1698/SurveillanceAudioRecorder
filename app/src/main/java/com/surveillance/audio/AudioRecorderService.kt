@@ -68,6 +68,11 @@ class AudioRecorderService : Service() {
                     val msg = intent.getStringExtra("message") ?: "未知錯誤"
                     Log.e(TAG, "致命錯誤: $msg")
                     broadcastStatus("fatal", msg)
+                    // 關鍵：錄音器已自行終止，若服務不同步收攤，
+                    // isRecording 會永遠停在 true —— WakeLock continue 持有、
+                    // 前台通知不消失、心跳持續跑，而且使用者再按「開始錄音」
+                    // 會被 getAndSet(true) 擋掉，等同整個 App 卡死只能強制停止。
+                    stopRecording()
                 }
             }
         }
@@ -100,7 +105,16 @@ class AudioRecorderService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // START_STICKY 重啟時 intent 為 null：此時服務既未進前台也不在錄音，
+        // 放著會變成一個空掛在背景的 Service，直接收掉。
+        if (intent?.action == null) {
+            if (!isRecording.get()) {
+                Log.i(TAG, "無動作的重啟，停止服務")
+                stopSelf()
+            }
+            return START_STICKY
+        }
+        when (intent.action) {
             ACTION_START -> startRecording(intent)
             ACTION_STOP -> stopRecording()
             ACTION_PAUSE -> pauseRecording()
@@ -246,7 +260,10 @@ class AudioRecorderService : Service() {
 
     private fun broadcastStatus(status: String, extra: String? = null) {
         sendBroadcast(Intent(ACTION_STATUS_CHANGED).apply {
-            putExtra("status", status); putExtra("timestamp", System.currentTimeMillis()); extra?.let { putExtra("extra", it) }
+            setPackage(packageName)   // 限定自家套件，避免隱式廣播外洩
+            putExtra("status", status)
+            putExtra("timestamp", System.currentTimeMillis())
+            extra?.let { putExtra("extra", it) }
         })
     }
 

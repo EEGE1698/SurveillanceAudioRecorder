@@ -6,6 +6,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.floatingactionbutton.FloatingActionButton
+import com.surveillance.audio.upload.AudioUploadWorker
 import java.io.File
 class RecordHistoryActivity : AppCompatActivity() {
     private lateinit var recyclerView: RecyclerView
@@ -23,10 +24,14 @@ class RecordHistoryActivity : AppCompatActivity() {
         loadRecordings()
     }
     override fun onResume() { super.onResume(); loadRecordings() }
+    /** 目錄掃描與排序屬磁碟 I/O，移到背景執行緒後再回主執行緒更新清單。 */
     private fun loadRecordings() {
         val dir = getExternalFilesDir("recordings") ?: return
-        val files = dir.listFiles { _, n -> n.endsWith(".aac") || n.endsWith(".wav") }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        adapter.submitList(files)
+        Thread {
+            val files = dir.listFiles { _, n -> n.endsWith(".aac") }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            runOnUiThread { if (!isFinishing && !isDestroyed) adapter.submitList(files) }
+        }.start()
     }
     private fun playFile(file: File) {
         if (file.absolutePath in SettingsManager(this).activeRecordingPaths) {

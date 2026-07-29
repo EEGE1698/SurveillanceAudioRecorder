@@ -271,6 +271,69 @@ ADTS 尚未閉合的分段，上傳後會在雲端留下損毀備份。
 
 ---
 
+## 第五輪：實際編譯驗證 + 完整除錯
+
+這一輪不是依清單修正，而是**真的把整個專案編譯了一次**。
+
+作法：Kotlin 編譯器（1.9.20）與 Android API 34 的 `android.jar` 都能從 GitHub 取得
+（在此環境的網路允許清單內），再為 AndroidX / Material / WorkManager / coroutines /
+NanoHTTPD 撰寫型別精確的 stub，並從實際 `res/` 產生 `R` 類別，即可對真實原始碼
+做完整型別檢查。**結果：抓到 3 個前四輪全部漏掉的編譯錯誤。**
+
+### 編譯錯誤（專案根本無法建置）
+
+1. **`MainActivity.kt` 與 `RecordHistoryActivity.kt` 缺少
+   `import com.surveillance.audio.upload.AudioUploadWorker`**
+   兩支檔案都直接使用 `AudioUploadWorker.enqueue(...)`，但它位於子套件 `.upload`，
+   沒有 import 就是 unresolved reference。
+   **這個錯誤從最初上傳的版本就存在，貫穿前四輪都沒被發現**——
+   因為括號平衡、package 對應、資源引用等靜態檢查都驗不到跨套件符號解析。
+
+2. **`AacAudioEncoder.stop()` 的 `synchronized` 泛型推導失敗**
+   `synchronized(codecLock) { ... }` 是泛型函式，其型別由 lambda 最後一個運算式推導。
+   該位置是 `if (codec != null) { ... }` 且沒有 `else`，Kotlin 要求作為運算式的 `if`
+   必須有 else，因此編譯失敗。
+   → 抽出回傳 `Unit` 的 `stopLocked()`，由 `synchronized(codecLock) { stopLocked() }` 委派。
+
+### 執行期邏輯問題（編譯器抓不到，靠人工追蹤狀態機發現）
+
+3. **致命錯誤後 Service 狀態永久失步（最嚴重）**
+   錄音器重試 5 次仍失敗時會 `broadcastError` 並自行終止，但 Service 收到
+   `FATAL_ERROR` 只有轉發給 UI，本身完全不收攤：`isRecording` 停在 `true`、
+   WakeLock 持續持有、前台通知不消失、心跳無限迴圈、串流伺服器不關。
+   使用者再按「開始錄音」會被 `if (isRecording.getAndSet(true)) return` 擋掉，
+   **等同整個 App 卡死，只能強制停止**。
+   → `FATAL_ERROR` 分支改為呼叫 `stopRecording()` 完整收攤。
+
+4. **`START_STICKY` 以 null intent 重啟時服務空掛背景**
+   系統重啟服務時 `intent` 為 null，`when` 沒有任何分支命中，服務既未進前台
+   也沒在錄音，就這樣掛著。→ 明確處理 null intent，未在錄音則 `stopSelf()`。
+
+5. **UI 主執行緒磁碟 I/O**
+   `MainActivity.updateStorageInfo()`（onCreate/onResume 都會呼叫）與
+   `RecordHistoryActivity.loadRecordings()` 都在主執行緒做 `listFiles()` 與
+   逐檔 `length()`；檔案累積到數百個時會造成畫面卡頓。→ 移到背景執行緒，
+   完成後 `runOnUiThread` 更新，並加上 `isFinishing/isDestroyed` 防護。
+
+6. **`pause()` 與 rotate 競逐鎖會產生殘留空檔**
+   兩者都要 `rotateMutex`。若 pause 先取得鎖關閉 encoder，接著 rotate 才進入，
+   會再開一個檔案；該檔在整個暫停期間沒有任何資料，卻仍被排入上傳。
+   → `rotateEncoderInternal()` 取得鎖後重新確認 `isRunning` 與 `isPaused`。
+
+7. **狀態廣播為隱式廣播** → `broadcastStatus()` 加上 `setPackage(packageName)`。
+
+### 驗證方法（可自行複現）
+```bash
+# 取得工具（皆來自 GitHub）
+curl -L -o kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v1.9.20/kotlin-compiler-1.9.20.zip
+curl -L -o android.jar https://raw.githubusercontent.com/Sable/android-platforms/master/android-34/android.jar
+```
+最終結果：**17 個原始檔、零錯誤、零警告，產出 71 個 class 檔。**
+另已交叉驗證：資源引用、Manifest 類別、權限宣告、preferences key
+與 SettingsManager 預設值 —— 全部一致。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

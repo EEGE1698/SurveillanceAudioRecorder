@@ -144,8 +144,10 @@ class AudioRouteManager(private val context: Context) {
                 if (!audioManager.isBluetoothScoAvailableOffCall) {
                     Log.w(TAG, "此裝置不支援通話外 SCO"); false
                 } else {
-                    @Suppress("DEPRECATION") audioManager.startBluetoothSco()
-                    @Suppress("DEPRECATION") audioManager.isBluetoothScoOn = true
+                    @Suppress("DEPRECATION")
+                    audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = true
                     true
                 }
             }
@@ -161,8 +163,10 @@ class AudioRouteManager(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
             } else {
-                @Suppress("DEPRECATION") audioManager.stopBluetoothSco()
-                @Suppress("DEPRECATION") audioManager.isBluetoothScoOn = false
+                @Suppress("DEPRECATION")
+                audioManager.stopBluetoothSco()
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = false
             }
         } catch (e: Exception) { Log.w(TAG, "清除 SCO 狀態失敗", e) }
     }

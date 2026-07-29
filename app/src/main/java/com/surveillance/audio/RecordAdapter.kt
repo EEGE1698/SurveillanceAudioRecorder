@@ -1,4 +1,5 @@
 package com.surveillance.audio
+
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -10,13 +11,41 @@ import androidx.recyclerview.widget.RecyclerView
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
-class RecordAdapter(private val onPlay: (File) -> Unit, private val onTranscribe: (File) -> Unit, private val onUpload: (File) -> Unit) : ListAdapter<File, RecordAdapter.VH>(Diff()) {
-    class VH(v: View) : RecyclerView.ViewHolder(v) { val name: TextView = v.findViewById(R.id.tvFileName); val size: TextView = v.findViewById(R.id.tvFileSize); val date: TextView = v.findViewById(R.id.tvFileDate); val btnPlay: Button = v.findViewById(R.id.btnPlay); val btnTranscribe: Button = v.findViewById(R.id.btnTranscribe); val btnUpload: Button = v.findViewById(R.id.btnUpload) }
-    override fun onCreateViewHolder(p: ViewGroup, t: Int) = VH(LayoutInflater.from(p.context).inflate(R.layout.item_record, p, false))
-    override fun onBindViewHolder(h: VH, i: Int) {
-        val f = getItem(i); val mb = f.length() / (1024.0 * 1024.0)
-        h.name.text = f.name; h.size.text = String.format("%.2f MB", mb); h.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(f.lastModified()))
-        h.btnPlay.setOnClickListener { onPlay(f) }; h.btnTranscribe.setOnClickListener { onTranscribe(f) }; h.btnUpload.setOnClickListener { onUpload(f) }
+
+class RecordAdapter(
+    private val onPlay: (File) -> Unit,
+    private val onTranscribe: (File) -> Unit,
+    private val onUpload: (File) -> Unit
+) : ListAdapter<File, RecordAdapter.VH>(Diff()) {
+
+    class VH(view: View) : RecyclerView.ViewHolder(view) {
+        val name: TextView = view.findViewById(R.id.tvFileName)
+        val size: TextView = view.findViewById(R.id.tvFileSize)
+        val date: TextView = view.findViewById(R.id.tvFileDate)
+        val btnPlay: Button = view.findViewById(R.id.btnPlay)
+        val btnTranscribe: Button = view.findViewById(R.id.btnTranscribe)
+        val btnUpload: Button = view.findViewById(R.id.btnUpload)
     }
-    class Diff : DiffUtil.ItemCallback<File>() { override fun areItemsTheSame(a: File, b: File) = a.absolutePath == b.absolutePath; override fun areContentsTheSame(a: File, b: File) = a.length() == b.length() && a.lastModified() == b.lastModified() }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
+        VH(LayoutInflater.from(parent.context).inflate(R.layout.item_record, parent, false))
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val file = getItem(position)
+        val mb = file.length() / (1024.0 * 1024.0)
+        holder.name.text = file.name
+        holder.size.text = String.format(Locale.getDefault(), "%.2f MB", mb)
+        holder.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault())
+            .format(Date(file.lastModified()))
+        holder.btnPlay.setOnClickListener { onPlay(file) }
+        holder.btnTranscribe.setOnClickListener { onTranscribe(file) }
+        holder.btnUpload.setOnClickListener { onUpload(file) }
+    }
+
+    class Diff : DiffUtil.ItemCallback<File>() {
+        override fun areItemsTheSame(oldItem: File, newItem: File) =
+            oldItem.absolutePath == newItem.absolutePath
+        override fun areContentsTheSame(oldItem: File, newItem: File) =
+            oldItem.length() == newItem.length() && oldItem.lastModified() == newItem.lastModified()
+    }
 }

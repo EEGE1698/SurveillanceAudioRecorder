@@ -116,32 +116,37 @@ class AacAudioEncoder(
     }
 
     fun stop() {
-        synchronized(codecLock) {
-            if (!isActive) return
-            isActive = false
-            val codec = mediaCodec
-            try {
-                if (codec != null) {
-                    val idx = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-                    if (idx >= 0) {
-                        codec.getInputBuffer(idx)?.clear()
-                        codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        drainOutput(endOfStream = true)
-                    } else {
-                        // 送不出 EOS，就不要等 EOS 旗標（否則會空轉），只排空現有輸出
-                        Log.w(TAG, "無法送出 EOS，改為排空現有輸出")
-                        drainOutput(endOfStream = false)
-                    }
-                    codec.stop()
-                    codec.release()
+        // 委派給回傳 Unit 的私有方法：若直接把 if 區塊當作 synchronized 的
+        // 最後一個運算式，Kotlin 會要求它是完整的 if-else 運算式而編譯失敗。
+        synchronized(codecLock) { stopLocked() }
+    }
+
+    /** 呼叫端必須已持有 codecLock。 */
+    private fun stopLocked() {
+        if (!isActive) return
+        isActive = false
+        val codec = mediaCodec
+        try {
+            if (codec != null) {
+                val idx = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                if (idx >= 0) {
+                    codec.getInputBuffer(idx)?.clear()
+                    codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    drainOutput(endOfStream = true)
+                } else {
+                    // 送不出 EOS 就不要等 EOS 旗標（否則會空轉），只排空現有輸出
+                    Log.w(TAG, "無法送出 EOS，改為排空現有輸出")
+                    drainOutput(endOfStream = false)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Encoder 停止異常", e)
-            } finally {
-                try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
-                mediaCodec = null
-                outputStream = null
+                codec.stop()
+                codec.release()
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Encoder 停止異常", e)
+        } finally {
+            try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
+            mediaCodec = null
+            outputStream = null
         }
     }
 
