@@ -1,13 +1,71 @@
 package com.surveillance.audio
+
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
+
+/**
+ * 開機自動啟動。
+ *
+ * 重要限制說明：
+ * BOOT_COMPLETED 本身雖是 Android 12 背景啟動前台服務的「豁免情境」，
+ * 但 Android 14 (API 34) 對 **麥克風型別** 的前台服務另有 while-in-use 限制——
+ * 背景啟動 microphone FGS 會被拒絕（ForegroundServiceStartNotAllowedException
+ * 或 SecurityException）。
+ *
+ * 因此這裡不假設一定會成功：嘗試啟動，失敗則改發通知提醒使用者手動開啟，
+ * 而不是讓 App 在開機瞬間閃退。
+ */
 class BootReceiver : BroadcastReceiver() {
+
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED && SettingsManager(context).autoStartOnBoot) {
-            Log.d(TAG, "開機自動啟動"); context.startForegroundService(Intent(context, AudioRecorderService::class.java).apply { action = AudioRecorderService.ACTION_START })
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        if (!SettingsManager(context).autoStartOnBoot) return
+
+        Log.d(TAG, "開機自動啟動")
+        try {
+            val serviceIntent = Intent(context, AudioRecorderService::class.java).apply {
+                action = AudioRecorderService.ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(serviceIntent)
+            } else {
+                context.startService(serviceIntent)
+            }
+        } catch (e: Exception) {
+            // Android 14+ 常見：背景無法啟動麥克風前台服務
+            Log.w(TAG, "開機自動啟動被系統拒絕，改為通知提醒", e)
+            notifyManualStart(context)
         }
     }
-    companion object { private const val TAG = "BootReceiver" }
+
+    private fun notifyManualStart(context: Context) {
+        try {
+            val pi = android.app.PendingIntent.getActivity(
+                context, 0,
+                Intent(context, MainActivity::class.java),
+                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = NotificationCompat.Builder(context, SurveillanceApp.CHANNEL_ID)
+                .setContentTitle("開機自動錄音未啟動")
+                .setContentText("系統限制背景啟動麥克風，請點此手動開始錄音")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(BOOT_NOTIFICATION_ID, n)
+        } catch (e: Exception) {
+            Log.e(TAG, "發送提醒通知失敗", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "BootReceiver"
+        private const val BOOT_NOTIFICATION_ID = 3001
+    }
 }

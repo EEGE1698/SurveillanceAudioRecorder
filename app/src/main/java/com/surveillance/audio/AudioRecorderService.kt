@@ -29,6 +29,7 @@ class AudioRecorderService : Service() {
     private var heartbeatJob: Job? = null
     private val heartbeatCounter = AtomicLong(0)
     private var lastHeartbeatTime = 0L
+    private var receiverRegistered = false
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -57,11 +58,26 @@ class AudioRecorderService : Service() {
         chunkedRecorder = ChunkedAudioRecorder(this)
         audioRouteManager = AudioRouteManager(this)
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
-        val filter = IntentFilter().apply {
-            addAction(ACTION_INTERRUPT); addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
-            addAction(Intent.ACTION_HEADSET_PLUG); addAction("com.surveillance.audio.FATAL_ERROR")
+        // 關鍵：系統廣播（耳機拔插、藍牙 SCO 狀態）來自 system UID，
+        // 若整批以 RECEIVER_NOT_EXPORTED 註冊會被直接擋掉，
+        // 導致 autoFallback 永遠不會觸發、藍牙斷線後錄音靜音卻無人察覺。
+        // 故拆成兩個 receiver 分別以正確的 flag 註冊。
+        val systemFilter = IntentFilter().apply {
+            addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+            addAction(Intent.ACTION_HEADSET_PLUG)
         }
-        registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        val appFilter = IntentFilter().apply {
+            addAction(ACTION_INTERRUPT)
+            addAction("com.surveillance.audio.FATAL_ERROR")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(statusReceiver, systemFilter, Context.RECEIVER_EXPORTED)
+            registerReceiver(statusReceiver, appFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(statusReceiver, systemFilter)
+            registerReceiver(statusReceiver, appFilter)
+        }
+        receiverRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -202,7 +218,10 @@ class AudioRecorderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
         super.onDestroy()
-        try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+        if (receiverRegistered) {
+            try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+            receiverRegistered = false
+        }
         if (isRecording.get()) stopRecording()
     }
 

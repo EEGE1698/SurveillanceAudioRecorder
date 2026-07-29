@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <external-files-path name="recordings" path="recordings/"/>
+    <!-- 主要路徑：getExternalFilesDir("recordings") -->
+    <external-files-path name="ext_recordings" path="recordings/"/>
+    <!-- 後備路徑：外部儲存不可用時 StorageManager 會退回 filesDir/recordings，
+         若此處未涵蓋，FileProvider.getUriForFile 會拋 IllegalArgumentException 閃退 -->
+    <files-path name="int_recordings" path="recordings/"/>
+    <!-- 保險：涵蓋整個 external-files 根目錄 -->
+    <external-files-path name="ext_root" path="."/>
 </paths>

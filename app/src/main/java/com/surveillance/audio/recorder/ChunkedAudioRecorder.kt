@@ -66,6 +66,7 @@ class ChunkedAudioRecorder(private val context: Context) {
     @Volatile private var totalSamples = 0L
     private var retryCount = 0
     private var backoffMs = 1000L
+    private var readErrorCount = 0
 
     enum class State { IDLE, RECORDING, PAUSED }
     @Volatile var currentState = State.IDLE
@@ -86,6 +87,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         totalSamples = 0L
         retryCount = 0
         backoffMs = 1000L
+        readErrorCount = 0
 
         // 重建 scope：上一輪 cleanup() 已將舊 scope cancel
         scope = createNewScope()
@@ -122,7 +124,16 @@ class ChunkedAudioRecorder(private val context: Context) {
                     val read = audioRecord?.read(buffer, 0, buffer.size) ?: -1
                     when (read) {
                         AudioRecord.ERROR_INVALID_OPERATION, AudioRecord.ERROR_BAD_VALUE -> {
-                            Log.e(TAG, "讀取錯誤: $read"); continue
+                            // 不可裸 continue：若硬體持續回錯，會變成無延遲熱迴圈，
+                            // CPU 直接滿載並使裝置過熱。加入退避與連續失敗上限。
+                            readErrorCount++
+                            Log.e(TAG, "讀取錯誤: $read (連續第 $readErrorCount 次)")
+                            if (readErrorCount >= MAX_READ_ERRORS) {
+                                broadcastError("音訊讀取持續失敗，錄音已停止")
+                                isRunning.set(false); break
+                            }
+                            delay(READ_ERROR_BACKOFF_MS)
+                            continue
                         }
                         AudioRecord.ERROR_DEAD_OBJECT -> {
                             if (retryCount >= MAX_RETRY) {
@@ -146,20 +157,24 @@ class ChunkedAudioRecorder(private val context: Context) {
                         }
                     }
                     if (read <= 0) { if (!isRunning.get()) break else continue }
-                    retryCount = 0; backoffMs = 1000L
+                    retryCount = 0; backoffMs = 1000L; readErrorCount = 0
+
+                    // 暫停期間：整段丟棄，且「不」推進 totalSamples。
+                    // 若在暫停時仍累加，恢復後 bookmark 軌的 PTS 會憑空跳過整段暫停時間，
+                    // 造成時間戳斷裂、部分播放器無法正常解碼。
+                    // 同時也不寫入環狀緩衝——使用者按暫停就是不要錄這段。
+                    if (isPaused) continue
 
                     val samplesInRead = read / bytesPerSample
 
-                    if (!isPaused) {
-                        currentEncoder?.let { enc ->
-                            val ptsUs = (totalSamples - currentEncoderStartSamples) * 1_000_000L / sampleRate
-                            enc.encode(buffer, 0, read, ptsUs)
-                        }
-                        bookmarkEncoder?.let { be ->
-                            val relSamples = bookmarkPreRollSamples + (totalSamples - bookmarkStartSamples)
-                            val ptsUs = relSamples * 1_000_000L / sampleRate
-                            be.encode(buffer, 0, read, ptsUs)
-                        }
+                    currentEncoder?.let { enc ->
+                        val ptsUs = (totalSamples - currentEncoderStartSamples) * 1_000_000L / sampleRate
+                        enc.encode(buffer, 0, read, ptsUs)
+                    }
+                    bookmarkEncoder?.let { be ->
+                        val relSamples = bookmarkPreRollSamples + (totalSamples - bookmarkStartSamples)
+                        val ptsUs = relSamples * 1_000_000L / sampleRate
+                        be.encode(buffer, 0, read, ptsUs)
                     }
                     bookmarkBuffer.write(buffer, read)
                     totalSamples += samplesInRead
@@ -405,5 +420,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         private const val PRE_ROLL_SECONDS = 180   // 前 3 分鐘
         private const val POST_ROLL_SECONDS = 420  // 後 7 分鐘
         private const val MAX_RETRY = 5
+        private const val MAX_READ_ERRORS = 50
+        private const val READ_ERROR_BACKOFF_MS = 50L
     }
 }

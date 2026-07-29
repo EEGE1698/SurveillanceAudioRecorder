@@ -164,18 +164,43 @@ class MainActivity : AppCompatActivity() {
         tvStorageInfo.text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files?.size ?: 0)
     }
 
+    /**
+     * 取得區網 IP。
+     *
+     * 原本只過濾「非 loopback 的 IPv4」並回傳第一個命中的位址，
+     * 若同時開著行動網路（rmnet）或 VPN（tun0），很容易抓到非區網介面，
+     * 導致畫面顯示的串流網址在區網內根本連不上。
+     *
+     * 改為三段式：優先 WiFi/熱點介面 → 其次任何 site-local 私有位址 → 最後才退回。
+     */
     private fun getLocalIpAddress(): String {
+        val wifiLike = listOf("wlan", "ap", "eth")
+        val excluded = listOf("rmnet", "tun", "ppp", "pdp", "clat", "dummy")
+        var siteLocalFallback: String? = null
+
         try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
             while (interfaces.hasMoreElements()) {
-                val addrs = interfaces.nextElement().inetAddresses
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name.lowercase()
+                if (excluded.any { name.startsWith(it) }) continue
+
+                val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
-                    if (!addr.isLoopbackAddress && addr.address.size == 4) return addr.hostAddress ?: "127.0.0.1"
+                    if (addr.isLoopbackAddress || addr.address.size != 4) continue
+                    val host = addr.hostAddress ?: continue
+
+                    if (wifiLike.any { name.startsWith(it) }) return host   // 最佳解
+                    if (addr.isSiteLocalAddress && siteLocalFallback == null) {
+                        siteLocalFallback = host                            // 次佳解
+                    }
                 }
             }
         } catch (_: Exception) {}
-        return "127.0.0.1"
+
+        return siteLocalFallback ?: "127.0.0.1"
     }
 
     private fun checkPermissions() {

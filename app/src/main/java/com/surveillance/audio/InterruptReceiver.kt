@@ -7,10 +7,16 @@ import android.telephony.TelephonyManager
 import android.util.Log
 
 /**
- * 監聽來電與低電量事件。偵測到時通知 Service 立即切斷目前分段（forceRotate），
- * 確保「突然中斷」情境下已錄內容安全落地。
+ * 監聽來電與低電量，通知 Service 立即切斷目前分段（確保已錄內容落地）。
+ *
+ * 注意：這裡改用 sendBroadcast 而非 startService。
+ * Android 8.0 起背景啟動 Service 受限（IllegalStateException），
+ * 雖然「已有前台服務執行中」屬於豁免情境，但若使用者當下沒在錄音，
+ * startService 仍會拋例外。改用廣播沒有這層限制，
+ * 且 AudioRecorderService 本來就已註冊 ACTION_INTERRUPT 的接收器。
  */
 class InterruptReceiver : BroadcastReceiver() {
+
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             "android.intent.action.PHONE_STATE" -> {
@@ -30,12 +36,14 @@ class InterruptReceiver : BroadcastReceiver() {
 
     private fun sendInterrupt(context: Context) {
         try {
-            context.startService(Intent(context, AudioRecorderService::class.java).apply {
-                action = AudioRecorderService.ACTION_INTERRUPT
-            })
+            context.sendBroadcast(
+                Intent(AudioRecorderService.ACTION_INTERRUPT).apply {
+                    // 限定自家套件，避免廣播外洩
+                    setPackage(context.packageName)
+                }
+            )
         } catch (e: Exception) {
-            // 背景啟動限制下可能失敗，忽略即可（Service 若在前台會照常運作）
-            Log.w(TAG, "無法送出中斷指令", e)
+            Log.w(TAG, "送出中斷廣播失敗", e)
         }
     }
 

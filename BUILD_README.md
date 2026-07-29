@@ -171,6 +171,59 @@ WakeLock 已 acquire，兩者都沒還原 → 服務永久無法再啟動、且�
 
 ---
 
+## 第三輪修正（本次）
+
+### 系統廣播被 RECEIVER_NOT_EXPORTED 擋掉（本輪最嚴重）
+`AudioRecorderService` 把耳機拔插 (`ACTION_HEADSET_PLUG`) 與藍牙 SCO 狀態
+(`ACTION_SCO_AUDIO_STATE_UPDATED`) 和 App 內部動作註冊在同一個 filter，並整批以
+`RECEIVER_NOT_EXPORTED` 註冊。系統廣播來自 system UID，會被此旗標直接擋下——
+**`autoFallback()` 永遠不會被觸發**，藍牙斷線後錄音靜音卻無任何降級。
+→ 拆成兩個 filter：系統廣播以 `RECEIVER_EXPORTED` 註冊，App 內部廣播維持
+`RECEIVER_NOT_EXPORTED`；並加上 `receiverRegistered` 旗標避免重複反註冊。
+
+### 暫停期間時間軸仍推進 → 恢復後 PTS 跳躍
+`totalSamples` 在暫停時仍持續累加，恢復後 bookmark 軌的 PTS 會憑空跳過整段暫停時間。
+→ 暫停時直接 `continue`：不編碼、不寫環狀緩衝、不推進 `totalSamples`。
+（語意上也更正確——按暫停就是不要錄這段。）
+
+### 讀取錯誤裸 continue → CPU 滿載
+`ERROR_INVALID_OPERATION` / `ERROR_BAD_VALUE` 分支只記 log 就 `continue`，
+硬體持續回錯時會變成無延遲熱迴圈，CPU 100% 並使裝置過熱。
+→ 加入 50ms 退避與連續 50 次上限，超過則廣播錯誤並停止。
+
+### 上傳政策 KEEP 導致手動同步失效
+`ExistingWorkPolicy.KEEP` 在同名工作「尚未結束」時會靜默跳過新請求。
+若上次上傳卡在 ENQUEUED（等不到 WiFi）或重試狀態，使用者按「手動同步」不會有任何作用。
+→ 改為 `REPLACE`，取消舊工作並排入新的，確保手動同步一定生效。
+
+### PipedInputStream 預設 1024 bytes
+遠小於 AAC 幀突發量，讀端稍慢就會讓寫入端頻繁阻塞。
+→ 明確指定 256KB；Channel 容量 100 → 512；並補上 `flush()` 與斷線清理。
+
+### 開機自動啟動可能被系統拒絕
+`BOOT_COMPLETED` 本身雖是 Android 12 背景啟動 FGS 的豁免情境，但 Android 14 對
+**麥克風型別** FGS 另有 while-in-use 限制，背景啟動會被拒。
+→ 包 try/catch，失敗時改發通知請使用者手動開啟，而非開機瞬間閃退。
+
+### FileProvider 後備路徑未涵蓋
+`StorageManager` 在外部儲存不可用時會退回 `filesDir/recordings`，
+但 `file_paths.xml` 只宣告了 `external-files-path`，此時
+`FileProvider.getUriForFile()` 會拋 `IllegalArgumentException` 閃退。
+→ 補上 `files-path` 與 external-files 根目錄涵蓋。
+
+### 中斷指令改用廣播
+`InterruptReceiver` 原以 `startService()` 通知服務。雖已有 try/catch 不致崩潰，
+但未錄音時仍會拋例外。改用 `sendBroadcast(setPackage(自身))`，無背景啟動限制。
+
+### 其他
+- `WiFiMonitor`：移除 `isWifiEnabled` 後備分支（minSdk 24 > M，本就是死碼），
+  並加上 `NET_CAPABILITY_VALIDATED` 排除「連上 AP 但無法連外」的公共熱點。
+- `MainActivity.getLocalIpAddress()`：原本回傳第一個非 loopback IPv4，
+  同時開行動網路或 VPN 時極易抓到 rmnet/tun0，顯示的串流網址在區網連不上。
+  → 改為優先 wlan/ap/eth 介面 → 其次 site-local 私有位址 → 最後才退回。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

@@ -86,9 +86,14 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 .addTag("audio_upload")
                 // 以檔名為唯一鍵，避免同一檔重複排隊
                 .build()
+            // 用 REPLACE 而非 KEEP：
+            // KEEP 只會在「同名工作尚未結束」時跳過。若上次上傳中斷後卡在
+            // ENQUEUED/重試狀態（例如等不到 WiFi），使用者按「手動同步」時
+            // 新請求會被靜默忽略，該檔案再也無法重新觸發上傳。
+            // REPLACE 會取消舊的並排入新的，確保手動同步一定生效。
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "backup_${file.name}",
-                ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.REPLACE,
                 request
             )
         }
