@@ -184,6 +184,11 @@ class AacAudioEncoder(
                     val size = bufferInfo.size
                     if (size > 0) {
                         if (chunkScratch.size < size) chunkScratch = ByteArray(size)
+                        // 必須依 bufferInfo 明確定位：部分 MediaCodec 實作回傳的
+                        // ByteBuffer position 不保證為 0，直接 get() 會讀到錯誤位置
+                        // 或拋 BufferUnderflowException。
+                        outputBuffer.position(bufferInfo.offset)
+                        outputBuffer.limit(bufferInfo.offset + size)
                         outputBuffer.get(chunkScratch, 0, size)
                         fillAdtsHeader(adtsHeaderBuffer, size + ADTS_HEADER_SIZE)
                         try {

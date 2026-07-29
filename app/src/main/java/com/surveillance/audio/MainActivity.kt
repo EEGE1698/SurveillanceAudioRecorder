@@ -155,7 +155,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 tvStatus.text = "錄音中"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.red))
                 btnPause.text = "暫停"; btnPause.setIconResource(android.R.drawable.ic_media_pause)
-                tvStreamInfo.text = "串流：http://${getLocalIpAddress()}:8080/live.aac"
+                tvStreamInfo.text = buildStreamInfo()
             }
         } else {
             btnStart.visibility = MaterialButton.VISIBLE; btnPause.visibility = MaterialButton.GONE; btnStop.visibility = MaterialButton.GONE; btnBookmark.isEnabled = false
@@ -177,6 +177,14 @@ class MainActivity : AppCompatActivity() {
             val text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files.size)
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
         }.start()
+    }
+
+    /** 串流狀態文字：未啟用時明確告知，啟用時附上含 token 的完整網址。 */
+    private fun buildStreamInfo(): String {
+        if (!settingsManager.streamingEnabled) return "串流：未啟用（可於進階設定開啟）"
+        val token = settingsManager.streamingToken
+            ?: return "串流：啟動中..."
+        return "串流：http://${getLocalIpAddress()}:${AudioRecorderService.STREAM_PORT}/live.aac?token=$token"
     }
 
     /**

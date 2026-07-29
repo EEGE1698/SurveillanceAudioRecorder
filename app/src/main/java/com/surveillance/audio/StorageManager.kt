@@ -1,11 +1,15 @@
 package com.surveillance.audio
 
-import android.content.Context
 import android.util.Log
+import android.content.Context
 import java.io.File
 
 /**
- * 本地錄音檔的容量與保留期管理。在每次開始錄音時呼叫一次即可。
+ * 本地錄音檔的容量與保留期管理。
+ *
+ * 重要：所有刪除路徑都必須排除 `activeRecordingPaths`——
+ * 保留政策是在錄音啟動時以背景協程執行，與錄音器的啟動是並行的，
+ * 若不排除，正在寫入的分段或 Bookmark 檔可能被刪掉，造成資料遺失。
  */
 class StorageManager(private val context: Context) {
     private val settings = SettingsManager(context)
@@ -14,31 +18,37 @@ class StorageManager(private val context: Context) {
         get() = (context.getExternalFilesDir("recordings") ?: File(context.filesDir, "recordings"))
             .apply { if (!exists()) mkdirs() }
 
-    private fun recordingFiles(): List<File> =
+    /** 全部錄音檔（含正在寫入者），僅供統計用。 */
+    private fun allRecordingFiles(): List<File> =
         recordingDir.listFiles { _, n -> n.endsWith(".aac") }?.toList() ?: emptyList()
 
-    fun totalSizeMb(): Double =
-        recordingFiles().sumOf { it.length() } / (1024.0 * 1024.0)
+    /** 可安全刪除的檔案：排除正在寫入中的。 */
+    private fun deletableFiles(): List<File> {
+        val active = settings.activeRecordingPaths
+        return allRecordingFiles().filter { it.absolutePath !in active }
+    }
 
-    /** 刪除超過天數限制的檔案。 */
+    fun totalSizeMb(): Double =
+        allRecordingFiles().sumOf { it.length() } / (1024.0 * 1024.0)
+
+    /** 刪除超過天數限制的檔案（不動正在寫入者）。 */
     fun cleanupOldRecordings() {
         val days = settings.autoDeleteDays
         if (days <= 0) return
         val cutoff = System.currentTimeMillis() - days * 24L * 60 * 60 * 1000
-        recordingFiles().filter { it.lastModified() < cutoff }.forEach {
+        deletableFiles().filter { it.lastModified() < cutoff }.forEach {
             Log.i(TAG, "清理過期: ${it.name}")
             it.delete()
         }
     }
 
-    /** 超過容量時，從最舊刪到 90% 以下。 */
+    /** 超過容量時，從最舊刪到 90% 以下（不動正在寫入者）。 */
     fun cleanupByStorageLimit() {
         val maxMb = settings.maxStorageMb
         if (maxMb <= 0) return
         var currentMb = totalSizeMb()
         if (currentMb <= maxMb) return
-        val files = recordingFiles().sortedBy { it.lastModified() }
-        for (f in files) {
+        for (f in deletableFiles().sortedBy { it.lastModified() }) {
             if (currentMb <= maxMb * 0.9) break
             val mb = f.length() / (1024.0 * 1024.0)
             Log.i(TAG, "空間不足，刪除: ${f.name}")
@@ -49,6 +59,26 @@ class StorageManager(private val context: Context) {
     fun runRetentionPolicy() {
         cleanupOldRecordings()
         cleanupByStorageLimit()
+    }
+
+    /**
+     * 程序啟動時呼叫：清除上一輪殘留的「錄製中」標記。
+     *
+     * `activeRecordingPaths` 的語意是「此刻有活的 encoder 正在寫入」。
+     * App 被強制關閉時不會執行 cleanup，這些路徑會殘留在 SharedPreferences，
+     * 導致那些檔案之後**永遠**被手動同步與播放跳過（靜默漏傳）。
+     * 由於本方法只在新程序啟動時執行，此時必定沒有任何 encoder 存活，
+     * 直接清空即為正確語意。被中斷的 ADTS 檔仍可播放至截斷處。
+     */
+    fun reconcileStaleActiveFiles() {
+        val stale = settings.activeRecordingPaths
+        if (stale.isEmpty()) return
+        Log.w(TAG, "偵測到 ${stale.size} 筆殘留的錄製中標記（上次非正常結束），已清除")
+        stale.forEach { path ->
+            val f = File(path)
+            if (f.exists()) Log.i(TAG, "  釋放: ${f.name} (${f.length()} bytes)")
+        }
+        settings.activeRecordingPaths = emptySet()
     }
 
     companion object { private const val TAG = "StorageManager" }

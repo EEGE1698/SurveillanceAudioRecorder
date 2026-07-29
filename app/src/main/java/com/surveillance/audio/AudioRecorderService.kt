@@ -167,10 +167,17 @@ class AudioRecorderService : Service() {
             catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
         }
 
-        streamingServer = try {
-            AudioStreamingServer(8080)
+        val settings = SettingsManager(this)
+        streamingServer = if (!settings.streamingEnabled) {
+            settings.streamingToken = null
+            Log.i(TAG, "串流未啟用（可於設定開啟）")
+            null
+        } else try {
+            AudioStreamingServer(STREAM_PORT).also { settings.streamingToken = it.token }
         } catch (e: Exception) {
-            Log.e(TAG, "串流伺服器啟動失敗，僅錄音不串流", e); null
+            Log.e(TAG, "串流伺服器啟動失敗，僅錄音不串流", e)
+            settings.streamingToken = null
+            null
         }
 
         // 路由：先讓 AudioManager 完成 SCO／通訊裝置綁定，
@@ -253,6 +260,7 @@ class AudioRecorderService : Service() {
         audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
         streamingServer?.shutdown(); streamingServer = null
+        SettingsManager(this).streamingToken = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
         broadcastStatus("idle")
@@ -306,6 +314,7 @@ class AudioRecorderService : Service() {
         const val ACTION_STATUS_CHANGED = "com.surveillance.audio.STATUS_CHANGED"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
         private const val NOTIFICATION_ID = 1001
+        const val STREAM_PORT = 8080
         /** WakeLock 逾時長度；heartbeat 每分鐘檢查並續期 */
         private const val WAKELOCK_TIMEOUT_MS = 10 * 60 * 60 * 1000L
         private const val TAG = "AudioRecorderService"

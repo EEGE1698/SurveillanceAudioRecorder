@@ -334,6 +334,67 @@ curl -L -o android.jar https://raw.githubusercontent.com/Sable/android-platforms
 
 ---
 
+## 第六輪修正（本次）
+
+### 資料遺失類
+
+**`StorageManager` 清理時未排除正在寫入的檔案**
+`cleanupOldRecordings()` / `cleanupByStorageLimit()` 直接列舉所有 `.aac` 並刪除。
+保留政策是在錄音啟動時以背景協程執行，與錄音器啟動並行，存在競爭窗口。
+→ 新增 `deletableFiles()`，所有刪除路徑一律排除 `activeRecordingPaths`。
+
+**`activeRecordingPaths` 在強制關閉後殘留（影響最大）**
+此集合語意是「此刻有活的 encoder 正在寫入」。App 被強殺時不會執行 cleanup，
+路徑會殘留在 SharedPreferences，導致那些檔案之後**永遠**被手動同步與播放跳過，
+使用者不會收到任何提示——是靜默漏傳。
+→ `SurveillanceApp.onCreate()` 呼叫 `reconcileStaleActiveFiles()`：
+新程序啟動時必定沒有活的 encoder，直接清空即為正確語意。
+被中斷的 ADTS 檔仍可播放至截斷處。
+
+### 崩潰類
+
+**`AudioRecord.getMinBufferSize()` 未檢查負回傳值**
+裝置不支援該取樣率／聲道組合時會回傳 `ERROR(-1)` 或 `ERROR_BAD_VALUE(-2)`，
+接著 `ByteArray(minBufferSize * 2)` 直接拋 `NegativeArraySizeException`。
+→ 抽出 `requireMinBufferSize()` 統一檢查，失敗時丟出可讀訊息
+（提示使用者調整採樣率），由既有的 fatal 廣播路徑呈現。
+
+**MediaCodec 輸出緩衝區未定位**
+`getOutputBuffer()` 回傳的 ByteBuffer，其 position 不保證為 0。
+直接 `get()` 在部分廠商實作上會讀到錯誤位置或拋 `BufferUnderflowException`。
+→ 讀取前明確設定 `position(bufferInfo.offset)` 與 `limit(offset + size)`。
+
+### 安全性
+
+**串流端點無任何存取控制**
+服務綁定所有介面，且原本帶 `Access-Control-Allow-Origin: *`，
+同一 WiFi 下任何裝置／網頁都能收聽 `/live.aac`。錄音屬高度敏感資料。
+→ 三層處理：
+  1. 預設**關閉**串流，需在設定明確啟用
+  2. 每次啟動產生隨機 128-bit token，網址需帶 `?token=<token>`，
+     以常數時間比較避免時間差推測
+  3. 連線數上限 4，並移除 CORS 萬用字元
+UI 會顯示含 token 的完整網址。
+仍須注意：HTTP 明文傳輸，token 與音訊在區網內可被監聽，請勿在公共 WiFi 使用。
+
+### 資料完整性
+
+**上傳中途被取消會留下不完整的備份**
+第三輪把 `ExistingWorkPolicy` 改為 `REPLACE` 是為了修「手動同步被靜默忽略」，
+代價是會取消進行中的同名上傳。
+→ 改為「暫存檔 → 驗證長度 → 原子替換」：先寫 `<name>.part`，
+複製完成後比對長度，確認無誤才刪舊檔並更名。
+如此中途取消或斷線只會留下 `.part` 殘檔（下次執行時清除），
+**永遠不會出現檔名正確但內容不完整的假成功備份**。
+同時加上「正在錄製中的檔案一律 retry 不上傳」的防線。
+
+### 驗證
+NanoHTTPD 的 API（`IHTTPSession.getParameters()`、`Status.UNAUTHORIZED`、
+`Status.SERVICE_UNAVAILABLE`）皆已直接比對 GitHub 上 2.3.1 tag 的原始碼確認存在，
+非憑記憶。最終編譯：**17 個原始檔、零錯誤、零警告、72 個 class。**
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

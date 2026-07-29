@@ -101,8 +101,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             try {
                 initAudioRecord(routeManager?.getCurrentSource())
                 val sampleRate = settings.sampleRate
-                val channelConfig = if (settings.isMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
-                val minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+                val minBufferSize = requireMinBufferSize()
 
                 audioRecord?.startRecording()
                 rotateMutex.withLock { rotateEncoderInternal() }
@@ -195,10 +194,27 @@ class ChunkedAudioRecorder(private val context: Context) {
         Log.d(TAG, "錄音已啟動")
     }
 
+    /**
+     * 取得最小緩衝區大小並驗證。
+     * getMinBufferSize() 在裝置不支援該取樣率／聲道組合時會回傳
+     * ERROR(-1) 或 ERROR_BAD_VALUE(-2)，若不檢查就拿去 `ByteArray(size * 2)`
+     * 會直接拋 NegativeArraySizeException 崩潰。
+     */
+    private fun requireMinBufferSize(): Int {
+        val channelConfig = if (settings.isMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val size = AudioRecord.getMinBufferSize(settings.sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+        if (size == AudioRecord.ERROR || size == AudioRecord.ERROR_BAD_VALUE || size <= 0) {
+            throw IllegalStateException(
+                "裝置不支援此錄音設定（${settings.sampleRate}Hz / ${if (settings.isMono) "單" else "雙"}聲道），請到設定調整採樣率"
+            )
+        }
+        return size
+    }
+
     private fun initAudioRecord(source: AudioRouteManager.AudioSource?) {
         val sampleRate = settings.sampleRate
         val channelConfig = if (settings.isMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
-        val minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+        val minBufferSize = requireMinBufferSize()
         val record = try {
             AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelConfig,
                 AudioFormat.ENCODING_PCM_16BIT, minBufferSize * 2)

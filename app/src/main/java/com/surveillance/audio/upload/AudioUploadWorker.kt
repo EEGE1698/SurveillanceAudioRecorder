@@ -12,59 +12,88 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * 雲端備份 Worker（改用 Storage Access Framework，免 API 金鑰）。
+ * 雲端備份 Worker（Storage Access Framework，免 API 金鑰）。
  *
- * 使用者在設定中透過系統選擇器指定一個備份資料夾——可以是
- * Google Drive / OneDrive / Dropbox / 本機資料夾等任何支援 SAF 的位置。
- * WorkManager 以 UNMETERED（WiFi）為條件排程，連上 WiFi 才複製。
+ * 完整性策略（重點）：
+ * 上傳採「暫存檔 → 驗證長度 → 原子替換」三步：
+ *  1. 先寫入 `<name>.part`
+ *  2. 複製完成後比對長度，不符即刪除暫存檔並重試
+ *  3. 確認無誤才刪除舊檔並把暫存檔更名為正式檔名
  *
- * 備份成功後「不」刪除本地檔（避免雲端同步尚未真正完成就遺失）；
- * 本地清理交由 StorageManager 的容量/天數政策處理。
+ * 這讓中途被取消（例如 ExistingWorkPolicy.REPLACE 取代了進行中的同名工作）
+ * 或網路中斷時，雲端上只會留下一個 `.part` 殘檔，
+ * 永遠不會出現「檔名正確但內容不完整」的假成功備份。
  */
 class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()
         val file = File(filePath)
-        if (!file.exists() || file.length() == 0L) return Result.success() // 沒東西可傳
+        if (!file.exists() || file.length() == 0L) return Result.success()
 
         val settings = SettingsManager(applicationContext)
         if (!settings.cloudBackupEnabled) return Result.success()
 
-        val folderUriStr = settings.backupFolderUri
-            ?: run {
-                Log.w(TAG, "尚未設定備份資料夾，略過：${file.name}")
-                return Result.success()
-            }
+        // 正在寫入中的檔案絕不上傳（ADTS 尚未寫完）
+        if (file.absolutePath in settings.activeRecordingPaths) {
+            Log.i(TAG, "檔案錄製中，稍後再傳：${file.name}")
+            return Result.retry()
+        }
+
+        val folderUriStr = settings.backupFolderUri ?: run {
+            Log.w(TAG, "尚未設定備份資料夾，略過：${file.name}")
+            return Result.success()
+        }
 
         return withContext(Dispatchers.IO) {
+            var partFile: DocumentFile? = null
             try {
-                val treeUri = Uri.parse(folderUriStr)
-                val dir = DocumentFile.fromTreeUri(applicationContext, treeUri)
+                val dir = DocumentFile.fromTreeUri(applicationContext, Uri.parse(folderUriStr))
                 if (dir == null || !dir.canWrite()) {
                     Log.e(TAG, "備份資料夾不可寫，稍後重試")
                     return@withContext Result.retry()
                 }
 
-                // 已存在且大小相同 → 視為已備份
+                val expectedLength = file.length()
+
+                // 已存在且長度相符 → 視為已備份
                 val existing = dir.findFile(file.name)
-                if (existing != null && existing.length() == file.length()) {
-                    Log.d(TAG, "已存在，跳過：${file.name}")
+                if (existing != null && existing.length() == expectedLength) {
+                    Log.d(TAG, "已存在且長度相符，跳過：${file.name}")
                     return@withContext Result.success()
                 }
-                existing?.delete() // 大小不同表示上次沒傳完，刪掉重傳
 
-                val target = dir.createFile("audio/aac", file.name)
+                // 清掉上次殘留的暫存檔
+                dir.findFile(file.name + PART_SUFFIX)?.delete()
+
+                partFile = dir.createFile("application/octet-stream", file.name + PART_SUFFIX)
                     ?: return@withContext Result.retry()
 
-                applicationContext.contentResolver.openOutputStream(target.uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out, 32 * 1024) }
+                applicationContext.contentResolver.openOutputStream(partFile.uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out, COPY_BUFFER) }
                 } ?: return@withContext Result.retry()
 
-                Log.d(TAG, "備份成功: ${file.name}")
+                // 寫入後驗證長度
+                val written = partFile.length()
+                if (written != expectedLength) {
+                    Log.e(TAG, "長度不符（預期 $expectedLength，實得 $written），刪除暫存檔重試")
+                    partFile.delete()
+                    return@withContext Result.retry()
+                }
+
+                // 原子替換：確認完整後才動正式檔名
+                existing?.delete()
+                if (!partFile.renameTo(file.name)) {
+                    Log.e(TAG, "更名失敗：${file.name}")
+                    partFile.delete()
+                    return@withContext Result.retry()
+                }
+
+                Log.d(TAG, "備份成功: ${file.name} ($written bytes)")
                 Result.success()
             } catch (e: Exception) {
                 Log.e(TAG, "備份失敗: ${file.name}", e)
+                try { partFile?.delete() } catch (_: Exception) {}
                 Result.retry()
             }
         }
@@ -73,6 +102,8 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
     companion object {
         const val KEY_FILE_PATH = "file_path"
         private const val TAG = "AudioUploadWorker"
+        private const val PART_SUFFIX = ".part"
+        private const val COPY_BUFFER = 64 * 1024
 
         fun enqueue(context: Context, file: File) {
             val constraints = Constraints.Builder()
@@ -83,19 +114,17 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 .setConstraints(constraints)
                 .setInputData(workDataOf(KEY_FILE_PATH to file.absolutePath))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
-                .addTag("audio_upload")
-                // 以檔名為唯一鍵，避免同一檔重複排隊
+                .addTag(TAG_UPLOAD)
                 .build()
-            // 用 REPLACE 而非 KEEP：
-            // KEEP 只會在「同名工作尚未結束」時跳過。若上次上傳中斷後卡在
-            // ENQUEUED/重試狀態（例如等不到 WiFi），使用者按「手動同步」時
-            // 新請求會被靜默忽略，該檔案再也無法重新觸發上傳。
-            // REPLACE 會取消舊的並排入新的，確保手動同步一定生效。
+            // REPLACE 確保手動同步一定生效（KEEP 會在舊工作卡在重試時靜默忽略新請求）。
+            // 取消進行中的上傳是安全的：上面的暫存檔機制保證不會留下不完整的正式檔。
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "backup_${file.name}",
                 ExistingWorkPolicy.REPLACE,
                 request
             )
         }
+
+        const val TAG_UPLOAD = "audio_upload"
     }
 }

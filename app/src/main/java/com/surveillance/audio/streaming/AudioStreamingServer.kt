@@ -7,48 +7,65 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 區網即時串流（AAC/ADTS over HTTP chunked）。
  *
- * 緩衝設計：
- *  - PipedInputStream 預設僅 1024 bytes，遠小於一次 AAC 幀突發量，
- *    寫入端會頻繁阻塞（甚至在讀端稍慢時卡死該客戶端協程）。
- *    這裡明確指定 256KB。
- *  - Channel 每個元素都是「一個完整的 ADTS 幀」（header + payload 已在編碼器組好），
- *    因此溢位時丟棄的是整幀，不會截斷幀結構、也不會破壞 ADTS 同步字；
- *    客戶端解碼器會在下一個 0xFFF sync word 重新同步。
- *    仍加大容量以降低丟幀機率。
+ * 存取控制：
+ * 此服務會綁定所有網路介面，同一個 WiFi 下的任何裝置都連得到。
+ * 錄音內容屬高度敏感資料，因此要求隨機 token 才能取得串流：
+ *   http://<手機IP>:8080/live.aac?token=<token>
+ * token 於每次啟動重新產生，服務停止即失效。
+ *
+ * 注意：HTTP 明文傳輸，token 與音訊在區網內可被監聽。
+ * 這是區網便利性與安全性的取捨，請勿在公共 WiFi 開啟串流。
  */
 class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
 
     private val clients = ConcurrentHashMap<PipedOutputStream, ClientStreamer>()
 
+    /** 本次啟動的存取權杖 */
+    val token: String = generateToken()
+
     init {
         start(SOCKET_READ_TIMEOUT, false)
-        Log.d(TAG, "串流伺服器啟動於 port $port")
+        Log.d(TAG, "串流伺服器啟動於 port $port（已啟用 token 驗證）")
     }
 
     override fun serve(session: IHTTPSession): Response {
-        if (session.uri == "/live.aac") {
-            return try {
-                val pipedInput = PipedInputStream(PIPE_BUFFER_SIZE)
-                val pipedOutput = PipedOutputStream(pipedInput)
-                val streamer = ClientStreamer(pipedOutput) { clients.remove(it.outputStream) }
-                clients[pipedOutput] = streamer
-                Log.i(TAG, "新客戶端連線，目前 ${clients.size} 個")
-                newChunkedResponse(Response.Status.OK, "audio/aac", pipedInput).apply {
-                    addHeader("Access-Control-Allow-Origin", "*")
-                    addHeader("Cache-Control", "no-cache")
-                    addHeader("Connection", "close")
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "建立串流失敗", e)
-                newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "Stream error")
-            }
+        if (session.uri != "/live.aac") {
+            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
         }
-        return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
+
+        // ── 存取控制 ──
+        val provided = session.parameters["token"]?.firstOrNull()
+        if (provided == null || !constantTimeEquals(provided, token)) {
+            Log.w(TAG, "拒絕未授權的串流請求")
+            return newFixedLengthResponse(Response.Status.UNAUTHORIZED, "text/plain", "Unauthorized")
+        }
+        if (clients.size >= MAX_CLIENTS) {
+            Log.w(TAG, "連線數已達上限 $MAX_CLIENTS，拒絕新連線")
+            return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, "text/plain", "Too many clients")
+        }
+
+        return try {
+            val pipedInput = PipedInputStream(PIPE_BUFFER_SIZE)
+            val pipedOutput = PipedOutputStream(pipedInput)
+            val streamer = ClientStreamer(pipedOutput) { clients.remove(it.outputStream) }
+            clients[pipedOutput] = streamer
+            Log.i(TAG, "新客戶端連線，目前 ${clients.size} 個")
+            newChunkedResponse(Response.Status.OK, "audio/aac", pipedInput).apply {
+                // 不再開放任意跨來源存取
+                addHeader("Cache-Control", "no-store")
+                addHeader("X-Content-Type-Options", "nosniff")
+                addHeader("Connection", "close")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "建立串流失敗", e)
+            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", "Stream error")
+        }
     }
 
     /** 由編碼器執行緒呼叫：必須非阻塞，絕不可回堵編碼流程。 */
@@ -64,11 +81,26 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
         Log.d(TAG, "串流伺服器已關閉")
     }
 
+    /** 避免以字串比較時間差推測 token */
+    private fun constantTimeEquals(a: String, b: String): Boolean {
+        if (a.length != b.length) return false
+        var diff = 0
+        for (i in a.indices) diff = diff or (a[i].code xor b[i].code)
+        return diff == 0
+    }
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     private class ClientStreamer(
         val outputStream: PipedOutputStream,
         private val onDisconnect: (ClientStreamer) -> Unit
     ) {
-        // 元素為完整 ADTS 幀；溢位丟整幀，不破壞幀邊界
+        // 元素為完整 ADTS 幀；溢位丟整幀，不破壞幀邊界，
+        // 客戶端解碼器會在下一個 0xFFF 同步字重新同步。
         val channel = Channel<ByteArray>(
             capacity = CHANNEL_CAPACITY,
             onBufferOverflow = BufferOverflow.DROP_OLDEST
@@ -83,8 +115,7 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
                         outputStream.write(frame)
                         outputStream.flush()
                     } catch (e: Exception) {
-                        // 客戶端斷線（Pipe broken）屬正常情況，不需噪音式記錄
-                        break
+                        break   // 客戶端斷線屬正常情況
                     }
                 }
             } finally {
@@ -104,8 +135,8 @@ class AudioStreamingServer(port: Int = 8080) : NanoHTTPD(port) {
 
     companion object {
         private const val TAG = "AudioStreamingServer"
-        /** 預設 1024 bytes 太小，寫入端會頻繁阻塞 */
         private const val PIPE_BUFFER_SIZE = 256 * 1024
         private const val CHANNEL_CAPACITY = 512
+        private const val MAX_CLIENTS = 4
     }
 }

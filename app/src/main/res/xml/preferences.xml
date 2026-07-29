@@ -51,6 +51,14 @@
             app:useSimpleSummaryProvider="true"/>
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="區網即時串流">
+        <SwitchPreferenceCompat
+            android:key="streaming_enabled"
+            android:title="開啟即時串流"
+            android:summary="同一 WiFi 可即時收聽。需 token 驗證，但為 HTTP 明文傳輸，請勿在公共 WiFi 使用"
+            android:defaultValue="false"/>
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="雲端與自動化">
         <SwitchPreferenceCompat
             android:key="cloud_backup"

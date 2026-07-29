@@ -31,6 +31,16 @@ class SettingsManager(context: Context) {
         get() = p.getBoolean("auto_start", false)
         set(v) = p.edit().putBoolean("auto_start", v).apply()
 
+    /** 是否開啟區網即時串流。預設關閉——錄音內容敏感，需使用者明確啟用。 */
+    var streamingEnabled: Boolean
+        get() = p.getBoolean("streaming_enabled", false)
+        set(v) = p.edit().putBoolean("streaming_enabled", v).apply()
+
+    /** 本次串流的存取權杖（由服務寫入，UI 讀取以組出網址）。 */
+    var streamingToken: String?
+        get() = p.getString("streaming_token", null)
+        set(v) = p.edit().putString("streaming_token", v).apply()
+
     /** SAF 備份資料夾 URI（persistable permission）。null = 尚未設定。 */
     var backupFolderUri: String?
         get() = p.getString("backup_folder_uri", null)
