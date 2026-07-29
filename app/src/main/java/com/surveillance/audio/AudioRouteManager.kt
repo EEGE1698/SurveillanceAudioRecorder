@@ -1,44 +1,119 @@
 package com.surveillance.audio
 
 import android.content.Context
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 
 /**
  * 音訊輸入路由管理。
  *
- * 重點修正：原本 switchRoute() 開頭若 audioRecord == null 就整個 return，
- * 但 Service 在「錄音尚未建立」的啟動階段就是傳 null 呼叫此方法——
- * 導致 currentSource 從未被設定、藍牙 SCO 也從未啟動，
- * 使用者選的藍牙來源被完全忽略（ChunkedAudioRecorder 後續讀到的仍是預設 BUILTIN_MIC）。
+ * 斷線偵測（重點）：
+ * Android 12 (API 31) 起改用 setCommunicationDevice() 綁定藍牙，
+ * 此路徑「不會」發出舊版的 ACTION_SCO_AUDIO_STATE_UPDATED 廣播——
+ * 若服務只監聽該廣播，新系統上藍牙關機時 autoFallback() 永遠不會執行，
+ * 錄音會卡在無效路由或整段靜音。
  *
- * 現在拆成兩件事：
- *  1. AudioManager 層級的通訊裝置／SCO 設定 —— 不需要 AudioRecord，一律執行。
- *  2. AudioRecord.preferredDevice 綁定 —— 只有拿得到 AudioRecord 時才做。
+ * 因此這裡自行註冊兩層監聽：
+ *  1. AudioDeviceCallback（API 23+）：輸入裝置被移除時觸發，涵蓋藍牙與有線，
+ *     是最通用可靠的一層。
+ *  2. OnCommunicationDeviceChangedListener（API 31+）：通訊裝置被系統換走時觸發，
+ *     補上 setCommunicationDevice 專屬的狀態變化。
  */
 class AudioRouteManager(private val context: Context) {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     enum class AudioSource { BUILTIN_MIC, BLUETOOTH_SCO, WIRED_HEADSET }
 
     @Volatile private var currentSource = AudioSource.BUILTIN_MIC
     fun getCurrentSource(): AudioSource = currentSource
 
-    /**
-     * @param audioRecord 可為 null（啟動階段尚未建立），此時只做 AudioManager 層級設定。
-     */
-    fun switchRoute(audioRecord: AudioRecord?, target: AudioSource) {
-        // 先記錄目標，讓稍後建立的 AudioRecord 能讀到正確來源
-        currentSource = target
+    /** 由 Service 設定：路由失效時要拿哪個 AudioRecord 來重新綁定 */
+    var audioRecordProvider: (() -> AudioRecord?)? = null
 
+    private var deviceCallback: AudioDeviceCallback? = null
+    private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    private var monitoring = false
+
+    // ───────────────────────── 監聽 ─────────────────────────
+
+    fun startMonitoring() {
+        if (monitoring) return
+        monitoring = true
+
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) {
+                removed ?: return
+                val lostBt = removed.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                val lostWired = removed.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                if ((lostBt && currentSource == AudioSource.BLUETOOTH_SCO) ||
+                    (lostWired && currentSource == AudioSource.WIRED_HEADSET)) {
+                    Log.w(TAG, "輸入裝置已移除，觸發自動降級")
+                    autoFallback(audioRecordProvider?.invoke())
+                }
+            }
+        }
+        deviceCallback = cb
+        try {
+            audioManager.registerAudioDeviceCallback(cb, mainHandler)
+        } catch (e: Exception) {
+            Log.e(TAG, "註冊 AudioDeviceCallback 失敗", e)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+                if (currentSource != AudioSource.BLUETOOTH_SCO) return@OnCommunicationDeviceChangedListener
+                if (device == null || device.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    Log.w(TAG, "通訊裝置已變更/移除，觸發自動降級")
+                    autoFallback(audioRecordProvider?.invoke())
+                }
+            }
+            commDeviceListener = listener
+            try {
+                audioManager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+            } catch (e: Exception) {
+                Log.e(TAG, "註冊 OnCommunicationDeviceChangedListener 失敗", e)
+            }
+        }
+        Log.d(TAG, "路由監聽已啟動")
+    }
+
+    fun stopMonitoring() {
+        if (!monitoring) return
+        monitoring = false
+        deviceCallback?.let {
+            try { audioManager.unregisterAudioDeviceCallback(it) } catch (_: Exception) {}
+        }
+        deviceCallback = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            commDeviceListener?.let {
+                try { audioManager.removeOnCommunicationDeviceChangedListener(it) } catch (_: Exception) {}
+            }
+        }
+        commDeviceListener = null
+        audioRecordProvider = null
+        Log.d(TAG, "路由監聽已停止")
+    }
+
+    // ───────────────────────── 切換 ─────────────────────────
+
+    /** @param audioRecord 可為 null（啟動階段尚未建立），此時只做 AudioManager 層級設定。 */
+    fun switchRoute(audioRecord: AudioRecord?, target: AudioSource) {
+        currentSource = target
         when (target) {
             AudioSource.BLUETOOTH_SCO -> {
-                val ok = enableBluetoothSco()
-                if (!ok) {
+                if (!enableBluetoothSco()) {
                     Log.w(TAG, "藍牙 SCO 無法啟用，降級為內建麥克風")
                     currentSource = AudioSource.BUILTIN_MIC
                     clearBtSco()
@@ -48,41 +123,29 @@ class AudioRouteManager(private val context: Context) {
                 bindDevice(audioRecord, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
             }
             AudioSource.WIRED_HEADSET -> {
-                clearBtSco()
-                bindDevice(audioRecord, AudioDeviceInfo.TYPE_WIRED_HEADSET)
+                clearBtSco(); bindDevice(audioRecord, AudioDeviceInfo.TYPE_WIRED_HEADSET)
             }
             AudioSource.BUILTIN_MIC -> {
-                clearBtSco()
-                bindDevice(audioRecord, AudioDeviceInfo.TYPE_BUILTIN_MIC)
+                clearBtSco(); bindDevice(audioRecord, AudioDeviceInfo.TYPE_BUILTIN_MIC)
             }
         }
         Log.i(TAG, "路由切換至: $currentSource (AudioRecord=${if (audioRecord != null) "已綁定" else "尚未建立"})")
     }
 
-    /** @return 是否成功啟用 SCO 路徑 */
     private fun enableBluetoothSco(): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val btDevice = audioManager.availableCommunicationDevices
                     .find { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-                if (btDevice == null) {
-                    Log.w(TAG, "找不到可用的藍牙通訊裝置")
-                    false
-                } else {
-                    val ok = audioManager.setCommunicationDevice(btDevice)
-                    if (!ok) Log.w(TAG, "setCommunicationDevice 回傳失敗")
-                    ok
-                }
+                if (btDevice == null) { Log.w(TAG, "找不到可用的藍牙通訊裝置"); false }
+                else audioManager.setCommunicationDevice(btDevice)
             } else {
                 @Suppress("DEPRECATION")
                 if (!audioManager.isBluetoothScoAvailableOffCall) {
-                    Log.w(TAG, "此裝置不支援通話外 SCO")
-                    false
+                    Log.w(TAG, "此裝置不支援通話外 SCO"); false
                 } else {
-                    @Suppress("DEPRECATION")
-                    audioManager.startBluetoothSco()
-                    @Suppress("DEPRECATION")
-                    audioManager.isBluetoothScoOn = true
+                    @Suppress("DEPRECATION") audioManager.startBluetoothSco()
+                    @Suppress("DEPRECATION") audioManager.isBluetoothScoOn = true
                     true
                 }
             }
@@ -98,17 +161,12 @@ class AudioRouteManager(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
             } else {
-                @Suppress("DEPRECATION")
-                audioManager.stopBluetoothSco()
-                @Suppress("DEPRECATION")
-                audioManager.isBluetoothScoOn = false
+                @Suppress("DEPRECATION") audioManager.stopBluetoothSco()
+                @Suppress("DEPRECATION") audioManager.isBluetoothScoOn = false
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "清除 SCO 狀態失敗", e)
-        }
+        } catch (e: Exception) { Log.w(TAG, "清除 SCO 狀態失敗", e) }
     }
 
-    /** audioRecord 為 null 時安全跳過（啟動階段正常情況）。 */
     private fun bindDevice(record: AudioRecord?, type: Int) {
         if (record == null) return
         try {
@@ -117,20 +175,23 @@ class AudioRouteManager(private val context: Context) {
             record.preferredDevice = target
             if (target != null) Log.i(TAG, "綁定輸入裝置: ${target.productName}")
             else Log.w(TAG, "裝置類型 $type 不存在，改用系統預設")
-        } catch (e: Exception) {
-            Log.e(TAG, "綁定裝置失敗", e)
-        }
+        } catch (e: Exception) { Log.e(TAG, "綁定裝置失敗", e) }
     }
 
-    /** 藍牙斷線時自動降級為內建麥克風。 */
+    /** 目前來源的裝置消失時降級為內建麥克風。 */
     fun autoFallback(audioRecord: AudioRecord?) {
-        if (currentSource != AudioSource.BLUETOOTH_SCO) return
-        val hasBt = try {
-            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        if (currentSource == AudioSource.BUILTIN_MIC) return
+        val targetType = when (currentSource) {
+            AudioSource.BLUETOOTH_SCO -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            AudioSource.WIRED_HEADSET -> AudioDeviceInfo.TYPE_WIRED_HEADSET
+            else -> return
+        }
+        val stillPresent = try {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).any { it.type == targetType }
         } catch (e: Exception) { false }
-        if (!hasBt) {
-            Log.w(TAG, "藍牙已斷線，自動降級為內建麥克風")
+
+        if (!stillPresent) {
+            Log.w(TAG, "$currentSource 已不可用，自動降級為內建麥克風")
             switchRoute(audioRecord, AudioSource.BUILTIN_MIC)
         }
     }

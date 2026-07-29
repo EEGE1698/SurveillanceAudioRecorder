@@ -239,6 +239,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 val f = lastFile
                 currentEncoder = null
                 lastFile = null
+                publishActiveFiles()
                 try { enc?.stop() } catch (_: Exception) {}
                 f?.let { enqueueIfValid(it) }
             }
@@ -297,6 +298,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                     bookmarkStartSamples = totalSamples
                     bookmarkFile = file
                     bookmarkEncoder = newEncoder   // 之後由錄音迴圈持續餵入
+                    publishActiveFiles()
                 }
 
                 bookmarkJob = scope.launch {
@@ -308,6 +310,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                             val f = bookmarkFile
                             bookmarkEncoder = null
                             bookmarkFile = null
+                            publishActiveFiles()
                             try { enc?.stop() } catch (_: Exception) {}
                             f?.let { enqueueIfValid(it) }
                         }
@@ -363,6 +366,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         currentEncoderStartSamples = totalSamples
         chunkIndex++
 
+        publishActiveFiles()
         try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止異常", e) }
         oldFile?.let { enqueueIfValid(it) }
     }
@@ -401,10 +405,21 @@ class ChunkedAudioRecorder(private val context: Context) {
             try { audioRecord?.release() } catch (_: Exception) {}
             audioRecord = null
             streamingServer = null
+            try { settings.activeRecordingPaths = emptySet() } catch (_: Exception) {}
         } finally {
             scope.cancel()
             Log.d(TAG, "資源釋放完成")
         }
+    }
+
+    /** 更新「正在寫入中」的檔案清單，供 UI 排除未閉合的檔案 */
+    private fun publishActiveFiles() {
+        try {
+            val active = mutableSetOf<String>()
+            lastFile?.let { active.add(it.absolutePath) }
+            bookmarkFile?.let { active.add(it.absolutePath) }
+            settings.activeRecordingPaths = active
+        } catch (e: Exception) { Log.w(TAG, "更新活動檔案清單失敗", e) }
     }
 
     private fun enqueueIfValid(f: File) {

@@ -41,6 +41,14 @@ class SettingsManager(context: Context) {
         get() = p.getString("max_storage_mb", "2048")?.toIntOrNull() ?: 2048
         set(v) = p.edit().putString("max_storage_mb", v.toString()).apply()
 
+    /**
+     * 目前正在寫入的錄音檔絕對路徑集合（常規分段 + Bookmark）。
+     * 由 ChunkedAudioRecorder 維護，供 UI 的「手動同步」排除未閉合的檔案。
+     */
+    var activeRecordingPaths: Set<String>
+        get() = p.getStringSet("active_recording_paths", emptySet()) ?: emptySet()
+        set(v) = p.edit().putStringSet("active_recording_paths", HashSet(v)).apply()
+
     /** 自動刪除超過 N 天的錄音。0 = 不刪除。 */
     var autoDeleteDays: Int
         get() = p.getString("auto_delete_days", "30")?.toIntOrNull() ?: 30

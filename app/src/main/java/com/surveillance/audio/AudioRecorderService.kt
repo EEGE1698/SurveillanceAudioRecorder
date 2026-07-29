@@ -29,25 +29,45 @@ class AudioRecorderService : Service() {
     private var heartbeatJob: Job? = null
     private val heartbeatCounter = AtomicLong(0)
     private var lastHeartbeatTime = 0L
-    private var receiverRegistered = false
+    private var receiversRegistered = false
 
-    private val statusReceiver = object : BroadcastReceiver() {
+    /**
+     * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
+     * 註：Android 12+ 改用 setCommunicationDevice 後不再發 SCO 廣播，
+     * 主要偵測改由 AudioRouteManager 的裝置監聽負責；此處保留作為舊版路徑。
+     */
+    private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                ACTION_INTERRUPT -> { Log.w(TAG, "中斷廣播"); chunkedRecorder.forceRotateChunk() }
                 AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED -> {
-                    if (intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1) == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
-                        Log.w(TAG, "藍牙斷線"); audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
+                    if (intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
+                        == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
+                        Log.w(TAG, "藍牙 SCO 斷線（舊版廣播）")
+                        audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
                     }
                 }
                 Intent.ACTION_HEADSET_PLUG -> {
                     if (intent.getIntExtra("state", -1) == 0) {
-                        Log.w(TAG, "有線拔除"); audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
+                        Log.w(TAG, "有線耳機拔除")
+                        audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
                     }
+                }
+            }
+        }
+    }
+
+    /** App 內部廣播接收器（RECEIVER_NOT_EXPORTED）。 */
+    private val appReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_INTERRUPT -> {
+                    Log.w(TAG, "中斷廣播：切斷分段")
+                    if (isRecording.get()) chunkedRecorder.forceRotateChunk()
                 }
                 "com.surveillance.audio.FATAL_ERROR" -> {
                     val msg = intent.getStringExtra("message") ?: "未知錯誤"
-                    Log.e(TAG, "致命錯誤: $msg"); broadcastStatus("fatal", msg)
+                    Log.e(TAG, "致命錯誤: $msg")
+                    broadcastStatus("fatal", msg)
                 }
             }
         }
@@ -58,10 +78,9 @@ class AudioRecorderService : Service() {
         chunkedRecorder = ChunkedAudioRecorder(this)
         audioRouteManager = AudioRouteManager(this)
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
-        // 關鍵：系統廣播（耳機拔插、藍牙 SCO 狀態）來自 system UID，
-        // 若整批以 RECEIVER_NOT_EXPORTED 註冊會被直接擋掉，
-        // 導致 autoFallback 永遠不會觸發、藍牙斷線後錄音靜音卻無人察覺。
-        // 故拆成兩個 receiver 分別以正確的 flag 註冊。
+        // 系統廣播（耳機拔插／SCO）來自 system UID，若以 RECEIVER_NOT_EXPORTED
+        // 註冊會被直接擋掉。這裡用「兩個獨立的 receiver 實例」分別註冊，
+        // 使註冊與反註冊嚴格一對一，不依賴框架對同一實例重複註冊的內部行為。
         val systemFilter = IntentFilter().apply {
             addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
             addAction(Intent.ACTION_HEADSET_PLUG)
@@ -71,13 +90,13 @@ class AudioRecorderService : Service() {
             addAction("com.surveillance.audio.FATAL_ERROR")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(statusReceiver, systemFilter, Context.RECEIVER_EXPORTED)
-            registerReceiver(statusReceiver, appFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(systemReceiver, systemFilter, Context.RECEIVER_EXPORTED)
+            registerReceiver(appReceiver, appFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
-            registerReceiver(statusReceiver, systemFilter)
-            registerReceiver(statusReceiver, appFilter)
+            registerReceiver(systemReceiver, systemFilter)
+            registerReceiver(appReceiver, appFilter)
         }
-        receiverRegistered = true
+        receiversRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -89,8 +108,15 @@ class AudioRecorderService : Service() {
             ACTION_BOOKMARK -> triggerBookmark()
             ACTION_INTERRUPT -> { if (isRecording.get()) { Log.w(TAG, "中斷指令：切斷分段"); chunkedRecorder.forceRotateChunk() } }
             ACTION_SWITCH_ROUTE -> {
-                val ordinal = intent.getIntExtra(EXTRA_AUDIO_SOURCE, 0)
-                chunkedRecorder.switchAudioRoute(AudioRouteManager.AudioSource.values()[ordinal])
+                // 未帶 extra 或帶入非法值時，values()[ordinal] 會拋
+                // ArrayIndexOutOfBoundsException 導致服務閃退
+                val ordinal = intent.getIntExtra(EXTRA_AUDIO_SOURCE, -1)
+                val sources = AudioRouteManager.AudioSource.values()
+                if (ordinal in sources.indices) {
+                    chunkedRecorder.switchAudioRoute(sources[ordinal])
+                } else {
+                    Log.w(TAG, "忽略非法的音源索引: $ordinal")
+                }
             }
         }
         return START_STICKY
@@ -119,8 +145,13 @@ class AudioRecorderService : Service() {
         }
         dir.mkdirs()
 
-        wakeLock?.let { if (!it.isHeld) it.acquire(10 * 60 * 60 * 1000L) }
-        try { StorageManager(this).runRetentionPolicy() } catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
+        wakeLock?.let { if (!it.isHeld) it.acquire(WAKELOCK_TIMEOUT_MS) }
+        // 磁碟 I/O 不可在主執行緒做：遍歷數百個檔案讀 length()/lastModified() 並刪除，
+        // 會延遲前台服務啟動（ForegroundServiceDidNotStartInTimeException）或凍結 UI
+        CoroutineScope(Dispatchers.IO).launch {
+            try { StorageManager(this@AudioRecorderService).runRetentionPolicy() }
+            catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
+        }
 
         streamingServer = try {
             AudioStreamingServer(8080)
@@ -131,12 +162,15 @@ class AudioRecorderService : Service() {
         // 路由：先讓 AudioManager 完成 SCO／通訊裝置綁定，
         // 此時 AudioRecord 尚未建立，故傳 null（switchRoute 已支援）
         val sourceOrdinal = intent?.getIntExtra(EXTRA_AUDIO_SOURCE, -1) ?: -1
-        if (sourceOrdinal >= 0) {
-            val sources = AudioRouteManager.AudioSource.values()
-            if (sourceOrdinal < sources.size) {
-                audioRouteManager.switchRoute(null, sources[sourceOrdinal])
-            }
+        val sources = AudioRouteManager.AudioSource.values()
+        if (sourceOrdinal in sources.indices) {
+            audioRouteManager.switchRoute(null, sources[sourceOrdinal])
         }
+
+        // 路由斷線監聽：Android 12+ 的 setCommunicationDevice 不會發舊版 SCO 廣播，
+        // 必須靠 AudioDeviceCallback / OnCommunicationDeviceChangedListener 才收得到
+        audioRouteManager.audioRecordProvider = { chunkedRecorder.getAudioRecord() }
+        audioRouteManager.startMonitoring()
 
         CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
         startHeartbeat()
@@ -182,6 +216,16 @@ class AudioRecorderService : Service() {
                 val c = heartbeatCounter.incrementAndGet()
                 val elapsed = System.currentTimeMillis() - lastHeartbeatTime
                 lastHeartbeatTime = System.currentTimeMillis()
+                // WakeLock 以逾時方式取得（10 小時），到期會自動釋放。
+                // 超過 10 小時的連續監控若不續期，CPU 會進入休眠使錄音停擺。
+                wakeLock?.let {
+                    if (!it.isHeld) {
+                        try {
+                            it.acquire(WAKELOCK_TIMEOUT_MS)
+                            Log.i(TAG, "WakeLock 已逾時，重新取得")
+                        } catch (e: Exception) { Log.e(TAG, "WakeLock 續期失敗", e) }
+                    }
+                }
                 Log.i(TAG, "HEARTBEAT #$c elapsed=${elapsed}ms wakelock=${wakeLock?.isHeld}")
                 delay(60000)
             }
@@ -192,6 +236,7 @@ class AudioRecorderService : Service() {
         if (!isRecording.getAndSet(false)) return
         Log.i(TAG, "Service 停止")
         heartbeatJob?.cancel()
+        audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
         streamingServer?.shutdown(); streamingServer = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
@@ -218,9 +263,11 @@ class AudioRecorderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
         super.onDestroy()
-        if (receiverRegistered) {
-            try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
-            receiverRegistered = false
+        if (receiversRegistered) {
+            // 一個實例對應一次反註冊，數量嚴格相符
+            try { unregisterReceiver(systemReceiver) } catch (_: Exception) {}
+            try { unregisterReceiver(appReceiver) } catch (_: Exception) {}
+            receiversRegistered = false
         }
         if (isRecording.get()) stopRecording()
     }
@@ -242,6 +289,8 @@ class AudioRecorderService : Service() {
         const val ACTION_STATUS_CHANGED = "com.surveillance.audio.STATUS_CHANGED"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
         private const val NOTIFICATION_ID = 1001
+        /** WakeLock 逾時長度；heartbeat 每分鐘檢查並續期 */
+        private const val WAKELOCK_TIMEOUT_MS = 10 * 60 * 60 * 1000L
         private const val TAG = "AudioRecorderService"
     }
 }

@@ -224,6 +224,53 @@ WakeLock 已 acquire，兩者都沒還原 → 服務永久無法再啟動、且�
 
 ---
 
+## 第四輪修正（本次）
+
+### Android 12+ 藍牙斷線降級失效（本輪最重要）
+`AudioRouteManager` 在 API 31+ 改用 `setCommunicationDevice()` 綁定藍牙，
+但服務仍只監聽舊版 `ACTION_SCO_AUDIO_STATE_UPDATED` 廣播——該廣播只由
+legacy `startBluetoothSco()` 路徑發出，新 API 不會觸發，
+導致 **Android 12 以上關閉藍牙耳機時 `autoFallback()` 完全不會執行**，
+錄音卡在無效路由或整段靜音。
+→ `AudioRouteManager` 自行註冊兩層監聽：
+  1. `AudioDeviceCallback`（API 23+）：輸入裝置移除時觸發，同時涵蓋藍牙與有線，是最通用的一層。
+  2. `OnCommunicationDeviceChangedListener`（API 31+）：補上 `setCommunicationDevice` 專屬的狀態變化。
+  由 Service 以 `audioRecordProvider` 提供當前 AudioRecord，並在 start/stop 時對應
+  `startMonitoring()` / `stopMonitoring()`。
+
+### WakeLock 逾時後未續期 → 長時間錄音停擺
+`acquire(10 小時)` 為硬性逾時，到期系統會自動釋放；heartbeat 只記錄 `isHeld` 卻不處理。
+超過 10 小時的連續監控會在 WakeLock 釋放後隨 CPU 休眠而中斷。
+→ heartbeat（每分鐘）檢查 `isHeld`，已釋放且仍在錄音時重新 `acquire()`。
+
+### ACTION_SWITCH_ROUTE 陣列越界崩潰
+`onStartCommand` 內 `values()[ordinal]` 沒有邊界檢查（上一輪只修了 `startRecording`），
+未帶 extra 或帶入非法值會拋 `ArrayIndexOutOfBoundsException` 使服務閃退。
+→ 改為 `if (ordinal in sources.indices)`。
+
+### 保留政策在主執行緒做磁碟 I/O
+`runRetentionPolicy()` 會遍歷目錄、讀取每個檔案的 `length()`/`lastModified()` 並刪除。
+檔案數多時在 `onStartCommand`（主執行緒）同步執行會延遲前台服務啟動。
+→ 移入 `Dispatchers.IO` 協程。
+
+### 手動同步會上傳「正在寫入中」的錄音檔
+`syncAll()` / `syncAllPending()` 列出所有 `.aac`，其中包含編碼器當下正在寫入、
+ADTS 尚未閉合的分段，上傳後會在雲端留下損毀備份。
+→ `ChunkedAudioRecorder` 透過 `SettingsManager.activeRecordingPaths` 即時登記
+  「正在寫入」的檔案（常規分段 + Bookmark），UI 同步與播放時一律排除。
+  採精確登記而非「丟掉最新一個」的推測法，暫停／Bookmark 等情境也不會誤判。
+
+### Receiver 註冊結構重整
+（註：原先「同一實例註冊兩次需反註冊兩次」的說法與框架行為不符——
+`LoadedApk` 對同一 receiver 實例會重用同一個 dispatcher，
+`unregisterReceiver()` 一次即會移除該 dispatcher 下的所有 filter，
+再呼叫第二次只會拋 `IllegalArgumentException`。）
+不過為了讓註冊與反註冊在程式碼層面嚴格一對一、不依賴框架內部行為，
+已改為 **兩個獨立的 receiver 實例**：`systemReceiver`（RECEIVER_EXPORTED）
+與 `appReceiver`（RECEIVER_NOT_EXPORTED），各自註冊一次、反註冊一次。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

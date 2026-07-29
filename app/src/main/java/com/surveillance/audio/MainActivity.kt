@@ -132,9 +132,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncAll() {
         val dir = getExternalFilesDir("recordings") ?: return
-        val files = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
-        files.forEach { AudioUploadWorker.enqueue(this, it) }
-        Toast.makeText(this, "已同步 ${files.size} 個檔案", Toast.LENGTH_SHORT).show()
+        val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
+        // 排除錄音器正在寫入的檔案：其 ADTS 尚未寫完，上傳會在雲端留下損毀備份
+        val active = settingsManager.activeRecordingPaths
+        val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
+        ready.forEach { AudioUploadWorker.enqueue(this, it) }
+        val skipped = all.size - ready.size
+        val msg = if (skipped > 0) "已同步 ${ready.size} 個檔案（略過 $skipped 個錄製中）"
+                  else "已同步 ${ready.size} 個檔案"
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         updateStorageInfo()
     }
 

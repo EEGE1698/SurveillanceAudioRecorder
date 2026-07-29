@@ -29,6 +29,10 @@ class RecordHistoryActivity : AppCompatActivity() {
         adapter.submitList(files)
     }
     private fun playFile(file: File) {
+        if (file.absolutePath in SettingsManager(this).activeRecordingPaths) {
+            Toast.makeText(this, "此檔案錄製中，請先停止或等待分段結束", Toast.LENGTH_SHORT).show()
+            return
+        }
         try {
             val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -41,5 +45,17 @@ class RecordHistoryActivity : AppCompatActivity() {
     }
     private fun transcribeFile(file: File) { Toast.makeText(this, "已排入 STT: ${file.name}", Toast.LENGTH_SHORT).show() }
     private fun uploadFile(file: File) { AudioUploadWorker.enqueue(this, file); Toast.makeText(this, "已排入上傳: ${file.name}", Toast.LENGTH_SHORT).show() }
-    private fun syncAllPending() { val dir = getExternalFilesDir("recordings") ?: return; val files = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray(); files.forEach { AudioUploadWorker.enqueue(this, it) }; Toast.makeText(this, "已同步 ${files.size} 個檔案", Toast.LENGTH_SHORT).show() }
+    private fun syncAllPending() {
+        val dir = getExternalFilesDir("recordings") ?: return
+        val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
+        val active = SettingsManager(this).activeRecordingPaths
+        val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
+        ready.forEach { AudioUploadWorker.enqueue(this, it) }
+        val skipped = all.size - ready.size
+        Toast.makeText(
+            this,
+            if (skipped > 0) "已同步 ${ready.size} 個（略過 $skipped 個錄製中）" else "已同步 ${ready.size} 個檔案",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
 }
