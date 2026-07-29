@@ -9,15 +9,13 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * AAC 硬體編碼器 (MediaCodec)，輸出帶 ADTS 標頭的 .aac 檔。
+ * AAC 編碼器 (MediaCodec)，輸出帶 ADTS 標頭的 .aac 檔案。
  *
- * PTS 策略（已修正）：
- *  - 呼叫端傳入的 ptsUs 一律視為「相對於此 encoder 開始的時間」。
- *  - encoder 內部不再二次扣除 basePtsUs（移除雙重扣除的 glitch）。
- *  - 呼叫端只要保證每個 encoder 的第一個 frame PTS 從 0 遞增即可。
+ * 執行緒安全：encode() 與 stop() 以 codecLock 互斥，
+ * 避免錄音迴圈正在 encode 時，pause()/rotate() 從另一個協程呼叫 stop()
+ * 造成 MediaCodec 並發存取（IllegalStateException 或原生層 crash）。
  *
- * 零拷貝：encode() 支援 offset/length，直接把共用緩衝區的片段餵入 MediaCodec，
- * 不再要求呼叫端先 copyOfRange()。
+ * PTS：呼叫端傳入的 ptsUs 視為「相對此 encoder 起點」的時間戳。
  */
 class AacAudioEncoder(
     private val sampleRate: Int,
@@ -30,6 +28,9 @@ class AacAudioEncoder(
     private var outputStream: BufferedOutputStream? = null
     @Volatile private var isActive = false
 
+    /** 保護 MediaCodec 不被跨執行緒並發存取 */
+    private val codecLock = Any()
+
     private val profile = 2 // AAC LC
     private val freqIdx = when (sampleRate) {
         96000 -> 0; 88200 -> 1; 64000 -> 2; 48000 -> 3; 44100 -> 4
@@ -38,85 +39,132 @@ class AacAudioEncoder(
         else -> 4
     }
     private val chanCfg = if (isMono) 1 else 2
+    private val bytesPerSample = chanCfg * 2
+
+    // 重用陣列，降低每幀 GC 壓力
+    private val adtsHeaderBuffer = ByteArray(ADTS_HEADER_SIZE)
+    private var chunkScratch = ByteArray(INITIAL_SCRATCH_SIZE)
+    private var frameScratch = ByteArray(INITIAL_SCRATCH_SIZE + ADTS_HEADER_SIZE)
 
     fun start() {
-        outputFile.parentFile?.mkdirs()
-        outputStream = BufferedOutputStream(FileOutputStream(outputFile), 32 * 1024)
-        val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, chanCfg).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        synchronized(codecLock) {
+            outputFile.parentFile?.mkdirs()
+            outputStream = BufferedOutputStream(FileOutputStream(outputFile), 32 * 1024)
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, chanCfg).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
+            }
+            mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                start()
+            }
+            isActive = true
         }
-        mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            start()
-        }
-        isActive = true
     }
 
-    /** 相容舊呼叫端：從 offset 0 開始編碼 length 個位元組。 */
+    /** 相容呼叫：從 offset 0 開始。 */
     fun encode(buffer: ByteArray, length: Int, ptsUs: Long) = encode(buffer, 0, length, ptsUs)
 
     /**
-     * 零拷貝編碼：直接把 buffer[offset, offset+length) 餵入編碼器。
-     * ptsUs 為「相對此 encoder」的時間戳（微秒）。
+     * 分段寫入編碼：MediaCodec 單一 input buffer 上限約 16KB，
+     * 長度超過時必須迴圈分批餵入，否則超出部分會被丟棄
+     * （Bookmark 一次傾倒 3 分鐘 PCM 時尤其嚴重）。
+     * 每一批依已寫入的 sample 數推算對應 PTS。
      */
     fun encode(buffer: ByteArray, offset: Int, length: Int, ptsUs: Long) {
         if (!isActive || length <= 0) return
-        val codec = mediaCodec ?: return
-        try {
-            val inputIndex = codec.dequeueInputBuffer(10000)
-            if (inputIndex >= 0) {
-                val input = codec.getInputBuffer(inputIndex)
-                if (input != null) {
-                    input.clear()
-                    val toWrite = minOf(length, input.remaining())
-                    input.put(buffer, offset, toWrite)
-                    codec.queueInputBuffer(inputIndex, 0, toWrite, ptsUs, 0)
+        synchronized(codecLock) {
+            if (!isActive) return
+            val codec = mediaCodec ?: return
+            var bytesWritten = 0
+            var starvedRetries = 0
+
+            while (bytesWritten < length && isActive) {
+                try {
+                    val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                    if (inputIndex >= 0) {
+                        starvedRetries = 0
+                        val input = codec.getInputBuffer(inputIndex)
+                        if (input != null) {
+                            input.clear()
+                            val toWrite = minOf(length - bytesWritten, input.remaining())
+                            input.put(buffer, offset + bytesWritten, toWrite)
+                            val batchPtsUs = ptsUs +
+                                    (bytesWritten / bytesPerSample) * 1_000_000L / sampleRate
+                            codec.queueInputBuffer(inputIndex, 0, toWrite, batchPtsUs, 0)
+                            bytesWritten += toWrite
+                        } else {
+                            // 拿不到 buffer，避免死轉
+                            if (++starvedRetries >= MAX_STARVED_RETRIES) break
+                        }
+                    } else {
+                        // 編碼器暫時沒有空位：先排空輸出騰出空間，超過上限就放棄本批
+                        if (++starvedRetries >= MAX_STARVED_RETRIES) {
+                            Log.w(TAG, "input buffer 長時間不可用，捨棄剩餘 ${length - bytesWritten} bytes")
+                            break
+                        }
+                    }
+                    drainOutput(endOfStream = false)
+                } catch (e: IllegalStateException) {
+                    Log.e(TAG, "encode 狀態異常", e); break
+                } catch (e: Exception) {
+                    Log.e(TAG, "encode 錯誤", e); break
                 }
             }
-            drainOutput(endOfStream = false)
-        } catch (e: IllegalStateException) {
-            Log.e(TAG, "encode 時 codec 狀態異常", e)
-        } catch (e: Exception) {
-            Log.e(TAG, "encode 例外", e)
         }
     }
 
     fun stop() {
-        if (!isActive) return
-        isActive = false
-        val codec = mediaCodec
-        try {
-            if (codec != null) {
-                val idx = codec.dequeueInputBuffer(10000)
-                if (idx >= 0) {
-                    codec.getInputBuffer(idx)?.clear()
-                    codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+        synchronized(codecLock) {
+            if (!isActive) return
+            isActive = false
+            val codec = mediaCodec
+            try {
+                if (codec != null) {
+                    val idx = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                    if (idx >= 0) {
+                        codec.getInputBuffer(idx)?.clear()
+                        codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        drainOutput(endOfStream = true)
+                    } else {
+                        // 送不出 EOS，就不要等 EOS 旗標（否則會空轉），只排空現有輸出
+                        Log.w(TAG, "無法送出 EOS，改為排空現有輸出")
+                        drainOutput(endOfStream = false)
+                    }
+                    codec.stop()
+                    codec.release()
                 }
-                drainOutput(endOfStream = true)
-                codec.stop()
-                codec.release()
+            } catch (e: Exception) {
+                Log.e(TAG, "Encoder 停止異常", e)
+            } finally {
+                try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
+                mediaCodec = null
+                outputStream = null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Encoder 關閉異常", e)
-        } finally {
-            try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
-            mediaCodec = null
-            outputStream = null
         }
     }
 
+    /**
+     * 排空編碼輸出。
+     * 重點修正：endOfStream 時遇到 INFO_TRY_AGAIN_LATER 不可無條件 continue，
+     * 否則若 EOS 旗標始終未到達（codec 異常／EOS 未成功入列），
+     * 會以 100ms 為週期永遠空轉，導致停止錄音時執行緒卡死。
+     * 這裡加上重試上限，逾時即放棄等待並正常返回。
+     */
     private fun drainOutput(endOfStream: Boolean) {
         val codec = mediaCodec ?: return
         val bufferInfo = MediaCodec.BufferInfo()
+        var eosWaitCount = 0
+
         while (true) {
-            val timeoutUs = if (endOfStream) 100000L else 0L
+            val timeoutUs = if (endOfStream) EOS_TIMEOUT_US else 0L
             val outputIndex = try {
                 codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             } catch (e: IllegalStateException) {
                 Log.e(TAG, "dequeueOutputBuffer 狀態異常", e); return
             }
+
             when {
                 outputIndex >= 0 -> {
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
@@ -124,49 +172,71 @@ class AacAudioEncoder(
                         continue
                     }
                     val outputBuffer = codec.getOutputBuffer(outputIndex)
-                    if (outputBuffer == null) { codec.releaseOutputBuffer(outputIndex, false); continue }
+                    if (outputBuffer == null) {
+                        codec.releaseOutputBuffer(outputIndex, false)
+                        continue
+                    }
                     val size = bufferInfo.size
                     if (size > 0) {
-                        val chunk = ByteArray(size)
-                        outputBuffer.get(chunk)
-                        val adtsHeader = createAdtsHeader(size + 7)
+                        if (chunkScratch.size < size) chunkScratch = ByteArray(size)
+                        outputBuffer.get(chunkScratch, 0, size)
+                        fillAdtsHeader(adtsHeaderBuffer, size + ADTS_HEADER_SIZE)
                         try {
-                            outputStream?.write(adtsHeader)
-                            outputStream?.write(chunk)
+                            outputStream?.write(adtsHeaderBuffer, 0, ADTS_HEADER_SIZE)
+                            outputStream?.write(chunkScratch, 0, size)
                         } catch (e: Exception) {
                             Log.e(TAG, "檔案寫入失敗", e)
                         }
                         val cb = onAacFrameReady
                         if (cb != null) {
                             try {
-                                val frame = ByteArray(adtsHeader.size + size)
-                                System.arraycopy(adtsHeader, 0, frame, 0, adtsHeader.size)
-                                System.arraycopy(chunk, 0, frame, adtsHeader.size, size)
+                                // 串流回呼會跨執行緒持有此陣列，必須給獨立副本
+                                val frame = ByteArray(ADTS_HEADER_SIZE + size)
+                                System.arraycopy(adtsHeaderBuffer, 0, frame, 0, ADTS_HEADER_SIZE)
+                                System.arraycopy(chunkScratch, 0, frame, ADTS_HEADER_SIZE, size)
                                 cb.invoke(frame)
-                            } catch (_: Exception) { /* 串流回呼不可阻塞編碼 */ }
+                            } catch (_: Exception) { /* 串流不可阻塞編碼 */ }
                         }
                     }
                     codec.releaseOutputBuffer(outputIndex, false)
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                    eosWaitCount = 0
                 }
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> { if (!endOfStream) return else continue }
+
+                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (!endOfStream) return
+                    if (++eosWaitCount >= MAX_EOS_WAIT) {
+                        Log.w(TAG, "等待 EOS 逾時 (${MAX_EOS_WAIT * EOS_TIMEOUT_US / 1000}ms)，強制結束排空")
+                        return
+                    }
+                }
+
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> { /* AAC 無需處理 */ }
                 else -> return
             }
         }
     }
 
-    private fun createAdtsHeader(frameLength: Int): ByteArray {
-        val header = ByteArray(7)
-        header[0] = 0xFF.toByte()
-        header[1] = 0xF9.toByte()
-        header[2] = (((profile - 1) shl 6) or (freqIdx shl 2) or (chanCfg shr 2)).toByte()
-        header[3] = (((chanCfg and 3) shl 6) or ((frameLength shr 11) and 0x03)).toByte()
-        header[4] = ((frameLength shr 3) and 0xFF).toByte()
-        header[5] = (((frameLength and 7) shl 5) or 0x1F).toByte()
-        header[6] = 0xFC.toByte()
-        return header
+    private fun fillAdtsHeader(target: ByteArray, frameLength: Int) {
+        target[0] = 0xFF.toByte()
+        target[1] = 0xF9.toByte()
+        target[2] = (((profile - 1) shl 6) or (freqIdx shl 2) or (chanCfg shr 2)).toByte()
+        target[3] = (((chanCfg and 3) shl 6) or ((frameLength shr 11) and 0x03)).toByte()
+        target[4] = ((frameLength shr 3) and 0xFF).toByte()
+        target[5] = (((frameLength and 7) shl 5) or 0x1F).toByte()
+        target[6] = 0xFC.toByte()
     }
 
-    companion object { private const val TAG = "AacAudioEncoder" }
+    companion object {
+        private const val TAG = "AacAudioEncoder"
+        private const val ADTS_HEADER_SIZE = 7
+        private const val MAX_INPUT_SIZE = 16384
+        private const val INITIAL_SCRATCH_SIZE = 8192
+        private const val INPUT_TIMEOUT_US = 10_000L
+        private const val EOS_TIMEOUT_US = 100_000L
+        /** EOS 最多等 10 × 100ms = 1 秒 */
+        private const val MAX_EOS_WAIT = 10
+        /** input buffer 連續取不到的容忍次數 */
+        private const val MAX_STARVED_RETRIES = 50
+    }
 }

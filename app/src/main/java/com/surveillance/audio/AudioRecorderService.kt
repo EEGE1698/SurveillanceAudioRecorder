@@ -7,7 +7,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -15,7 +17,6 @@ import androidx.core.app.NotificationCompat
 import com.surveillance.audio.recorder.ChunkedAudioRecorder
 import com.surveillance.audio.streaming.AudioStreamingServer
 import kotlinx.coroutines.*
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -81,23 +82,82 @@ class AudioRecorderService : Service() {
 
     private fun startRecording(intent: Intent?) {
         if (isRecording.getAndSet(true)) return
-        wakeLock?.acquire(10 * 60 * 60 * 1000L)
-        val dir = getExternalFilesDir("recordings") ?: return
+
+        // 最優先：必須在 startForegroundService() 後 5 秒內進入前台，
+        // 否則系統拋 ForegroundServiceDidNotStartInTimeException。
+        // 任何提早 return 的路徑都必須排在這之後。
+        if (!enterForeground()) {
+            isRecording.set(false)
+            stopSelf()
+            return
+        }
+
+        val dir = getExternalFilesDir("recordings")
+        if (dir == null) {
+            Log.e(TAG, "無法取得錄音目錄")
+            broadcastStatus("fatal", "無法取得儲存目錄，請檢查儲存空間")
+            isRecording.set(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         dir.mkdirs()
+
+        wakeLock?.let { if (!it.isHeld) it.acquire(10 * 60 * 60 * 1000L) }
         try { StorageManager(this).runRetentionPolicy() } catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
-        streamingServer = AudioStreamingServer(8080)
-        startForeground(NOTIFICATION_ID, buildNotification())
+
+        streamingServer = try {
+            AudioStreamingServer(8080)
+        } catch (e: Exception) {
+            Log.e(TAG, "串流伺服器啟動失敗，僅錄音不串流", e); null
+        }
+
+        // 路由：先讓 AudioManager 完成 SCO／通訊裝置綁定，
+        // 此時 AudioRecord 尚未建立，故傳 null（switchRoute 已支援）
         val sourceOrdinal = intent?.getIntExtra(EXTRA_AUDIO_SOURCE, -1) ?: -1
-        if (sourceOrdinal >= 0) audioRouteManager.switchRoute(null, AudioRouteManager.AudioSource.values()[sourceOrdinal])
+        if (sourceOrdinal >= 0) {
+            val sources = AudioRouteManager.AudioSource.values()
+            if (sourceOrdinal < sources.size) {
+                audioRouteManager.switchRoute(null, sources[sourceOrdinal])
+            }
+        }
+
         CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
         startHeartbeat()
         broadcastStatus("recording")
         Log.i(TAG, "Service 啟動")
     }
 
+    /**
+     * 進入前台。targetSdk 34 起，具 foregroundServiceType 的服務應以
+     * 明確型別呼叫 startForeground，避免 MissingForegroundServiceTypeException。
+     */
+    private fun enterForeground(): Boolean {
+        return try {
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "startForeground 失敗（可能缺少麥克風前台服務權限）", e)
+            broadcastStatus("fatal", "無法啟動前台服務：${e.message}")
+            false
+        }
+    }
+
     private fun pauseRecording() { if (!isRecording.get()) return; chunkedRecorder.pause(); broadcastStatus("paused") }
     private fun resumeRecording() { if (!isRecording.get()) return; chunkedRecorder.resume(); broadcastStatus("recording") }
-    private fun triggerBookmark() { if (!isRecording.get()) return; val file = chunkedRecorder.triggerBookmark(); broadcastStatus("bookmark", file?.absolutePath) }
+    private fun triggerBookmark() {
+        if (!isRecording.get()) return
+        // 非同步：pre-roll 傾倒與編碼在背景執行，避免卡住主執行緒造成 ANR
+        chunkedRecorder.triggerBookmark { file ->
+            if (file != null) broadcastStatus("bookmark", file.absolutePath)
+            else broadcastStatus("bookmark_failed", "Bookmark 建立失敗或已有標記進行中")
+        }
+    }
 
     private fun startHeartbeat() {
         heartbeatCounter.set(0); lastHeartbeatTime = System.currentTimeMillis()

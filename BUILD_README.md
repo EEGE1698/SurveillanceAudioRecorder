@@ -108,6 +108,69 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
+## 第二輪修正（本次）
+
+### 致命：AAC 編碼器停止時無限迴圈
+`drainOutput()` 在 `endOfStream=true` 時遇到 `INFO_TRY_AGAIN_LATER` 會無條件 `continue`。
+若 EOS 旗標始終未到達（codec 異常，或 `stop()` 裡 `dequeueInputBuffer` 回傳 -1 導致
+EOS 根本沒入列），迴圈會以 100ms 為週期**永遠空轉**，停止錄音時執行緒直接卡死。
+→ 加入 EOS 等待上限（10 × 100ms = 1 秒）逾時即返回；`stop()` 送不出 EOS 時
+改走「只排空現有輸出」路徑，不進入等待。
+
+### 致命：編碼器單次寫入上限造成資料遺失
+`encode()` 只塞一個 input buffer（上限 16KB）就 `queueInputBuffer`，超出部分丟棄。
+Bookmark 一次傾倒 3 分鐘 PCM（15–35MB）時，實際只會編到開頭約 0.1 秒。
+→ 改為 `while (bytesWritten < length)` 分段寫入迴圈，每批依已寫入 sample 數推算 PTS。
+（此項與 `CircularPcmBuffer.dumpTo()` 的快照化**必須成對套用**。）
+
+### 致命：Android 14 前台服務型別
+`targetSdk 34` 下以明確型別呼叫 `startForeground(id, notification,
+FOREGROUND_SERVICE_TYPE_MICROPHONE)`，避免 `MissingForegroundServiceTypeException`。
+→ 抽出 `enterForeground()`，API 29+ 走三參數多載，以下走兩參數。
+
+### 致命：startRecording 提早 return 導致服務啟動逾時
+原本 `val dir = getExternalFilesDir(...) ?: return` 排在 `startForeground()` **之前**，
+目錄取得失敗時會在未進入前台的狀態下 return，觸發
+`ForegroundServiceDidNotStartInTimeException`；且 `isRecording` 已被設為 true、
+WakeLock 已 acquire，兩者都沒還原 → 服務永久無法再啟動、且持續耗電。
+→ `enterForeground()` 移到最前面，所有失敗路徑都會還原 `isRecording`、
+釋放前台狀態並 `stopSelf()`。
+
+### 致命：藍牙 SCO 在初始化階段切換失效
+`switchRoute()` 開頭 `if (audioRecord == null) return`，但 Service 啟動時正是
+傳 `null` 呼叫（AudioRecord 尚未建立）→ `currentSource` 從未被設定、SCO 從未啟動，
+使用者選的藍牙來源被**完全忽略**。
+→ 拆成兩層：AudioManager 層級的通訊裝置／SCO 設定不需要 AudioRecord，一律執行；
+`preferredDevice` 綁定才做 null 檢查。並加上 SCO 啟用失敗時自動降級。
+
+### Bookmark 觸發造成 ANR
+`triggerBookmark()` 原為同步函式，而呼叫鏈是
+`MainActivity → startService → Service.onStartCommand`（**主執行緒**）。
+修好分段寫入後，pre-roll 傾倒會跑上千次編碼迭代，等於在 UI 執行緒上跑數百毫秒到數秒。
+→ 改為 `triggerBookmark(onResult: (File?) -> Unit)`，重活全部進背景協程，
+完成後以廣播回報；Service／MainActivity 呼叫端同步調整（新增 `bookmark_failed` 狀態）。
+
+### MediaCodec 跨執行緒競態
+錄音迴圈的 `encode()` 與 `pause()`／rotate 的 `stop()` 可能同時操作同一顆 MediaCodec
+（`MediaCodec` 非 thread-safe）→ `IllegalStateException` 或原生層 crash。
+→ 每個 `AacAudioEncoder` 加入 `codecLock`，`encode()`/`stop()`/`start()` 互斥。
+鎖順序固定為 `rotateMutex → codecLock`，錄音迴圈 encode 時不持有 rotateMutex，無死結。
+
+### CircularPcmBuffer 鎖定過久造成錄音丟幀
+`dumpTo()` 原本在 `synchronized` 區塊內直接編碼，會卡住錄音執行緒的 `write()`
+數百毫秒，造成 AudioRecord native 層 overrun（**不會出現在 App log**，極難排查）。
+→ 鎖內只做 `arraycopy` 快照後立即釋放，編碼在鎖外進行。
+
+### 其他
+- `ChunkedAudioRecorder` 的 `package` 宣告與所在目錄不符（`...audio` vs `...audio.recorder`），
+  會導致 `AudioRecorderService` 的 import 找不到符號、**整個專案編譯失敗**。已修正。
+- `CoroutineScope` 改為每次 `start()` 重建，避免上一輪 `cancel()` 後無法重啟。
+- 跨協程存取的欄位補上 `@Volatile`，保證記憶體可見性。
+- ADTS header 與輸出 chunk 改用重用陣列，降低每幀 GC 配置。
+- 清除死碼（`dumpTo` 未使用參數、`bookmarkJob` 殘留參考、未使用的 import）。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

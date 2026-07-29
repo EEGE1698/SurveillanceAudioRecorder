@@ -23,38 +23,36 @@ import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 分段錄音核心。單一 AudioRecord 讀取，雙軌（常規 + Bookmark）編碼。
+ * 分段錄音核心：單一 AudioRecord 讀取，雙軌（常規 + Bookmark）編碼。
  *
- * 已修正問題：
- *  1. rotateMutex 非可重入導致的自我死結（start 與 rotateEncoder 各自 withLock）。
- *  2. PTS 雙重扣除：改為每個 encoder 各自維護「開始樣本數」，餵入相對 PTS。
- *  3. stop() 的 runBlocking 阻塞主執行緒 → 改為非阻塞，join 在 IO 協程完成。
- *  4. cleanup 被 stop() 與協程 finally 重複呼叫 → 以 AtomicBoolean 保護只跑一次。
+ * 鎖順序約定（避免死結）：rotateMutex → AacAudioEncoder.codecLock。
+ * 錄音迴圈呼叫 encode() 時只取 codecLock，不取 rotateMutex，因此不會反向持鎖。
  */
 class ChunkedAudioRecorder(private val context: Context) {
 
     private val exceptionHandler = CoroutineExceptionHandler { _, e ->
-        Log.e(TAG, "協程未捕捉例外", e)
+        Log.e(TAG, "錄音協程未擷取例外", e)
         broadcastError("系統異常中斷: ${e.message}")
     }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
+    /** 每次 start() 重建，避免上一輪 cancel 後無法重啟 */
+    private var scope: CoroutineScope = createNewScope()
     private val rotateMutex = Mutex()
     private val settings = SettingsManager(context)
 
     private var audioRecord: AudioRecord? = null
 
-    // ── 常規軌 ──
-    private var currentEncoder: AacAudioEncoder? = null
-    private var currentEncoderStartSamples = 0L   // 此檔第一個 sample 對應的 totalSamples
-    private var lastFile: File? = null
+    @Volatile private var currentEncoder: AacAudioEncoder? = null
+    @Volatile private var currentEncoderStartSamples = 0L
+    @Volatile private var lastFile: File? = null
 
-    // ── Bookmark 軌 ──
     private lateinit var bookmarkBuffer: CircularPcmBuffer
-    private var bookmarkEncoder: AacAudioEncoder? = null
-    private var bookmarkFile: File? = null
-    private var bookmarkJob: Job? = null
-    private var bookmarkStartSamples = 0L         // bookmark encoder 的相對基準
-    private var bookmarkPreRollSamples = 0L       // dump 進去的前 N 分鐘樣本數（PTS 需接續）
+    @Volatile private var bookmarkEncoder: AacAudioEncoder? = null
+    @Volatile private var bookmarkFile: File? = null
+    @Volatile private var bookmarkJob: Job? = null
+    @Volatile private var bookmarkStartSamples = 0L
+    @Volatile private var bookmarkPreRollSamples = 0L
+    private val bookmarkBusy = AtomicBoolean(false)
 
     private val isRunning = AtomicBoolean(false)
     private val cleanedUp = AtomicBoolean(false)
@@ -65,7 +63,7 @@ class ChunkedAudioRecorder(private val context: Context) {
     private var streamingServer: AudioStreamingServer? = null
     private val shouldRotate = AtomicBoolean(false)
 
-    private var totalSamples = 0L
+    @Volatile private var totalSamples = 0L
     private var retryCount = 0
     private var backoffMs = 1000L
 
@@ -73,10 +71,14 @@ class ChunkedAudioRecorder(private val context: Context) {
     @Volatile var currentState = State.IDLE
         private set
 
+    private fun createNewScope(): CoroutineScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
     fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null) {
         if (isRunning.getAndSet(true)) return
         isPaused = false
         cleanedUp.set(false)
+        bookmarkBusy.set(false)
         currentState = State.RECORDING
         recordingsDir = baseDir
         streamingServer = server
@@ -84,6 +86,9 @@ class ChunkedAudioRecorder(private val context: Context) {
         totalSamples = 0L
         retryCount = 0
         backoffMs = 1000L
+
+        // 重建 scope：上一輪 cleanup() 已將舊 scope cancel
+        scope = createNewScope()
 
         val channels = if (settings.isMono) 1 else 2
         val bytesPerSample = channels * 2
@@ -98,8 +103,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 val minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
 
                 audioRecord?.startRecording()
-                // 第一個 encoder（不經過 withLock，因為主迴圈尚未平行存取）
-                rotateEncoderInternal()
+                rotateMutex.withLock { rotateEncoderInternal() }
 
                 val segmentMillis = settings.segmentDurationMinutes * 60 * 1000L
                 var segmentStart = System.currentTimeMillis()
@@ -121,12 +125,12 @@ class ChunkedAudioRecorder(private val context: Context) {
                             Log.e(TAG, "讀取錯誤: $read"); continue
                         }
                         AudioRecord.ERROR_DEAD_OBJECT -> {
-                            if (retryCount >= 5) {
-                                Log.e(TAG, "麥克風持續失效，放棄重試")
-                                broadcastError("麥克風無法存取，錄音已終止")
+                            if (retryCount >= MAX_RETRY) {
+                                Log.e(TAG, "裝置連續重試失敗，結束錄音")
+                                broadcastError("麥克風無法存取，錄音已停止")
                                 isRunning.set(false); break
                             }
-                            Log.w(TAG, "硬體失效，${backoffMs}ms 後重試...")
+                            Log.w(TAG, "錄音硬體異常，${backoffMs}ms 後重試...")
                             delay(backoffMs)
                             backoffMs = minOf(backoffMs * 2, 30000L)
                             retryCount++
@@ -136,7 +140,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                                 initAudioRecord(routeManager?.getCurrentSource())
                                 audioRecord?.startRecording()
                             } catch (e: Exception) {
-                                Log.e(TAG, "重建失敗", e); broadcastError("麥克風重建失敗"); isRunning.set(false); break
+                                Log.e(TAG, "重建失敗", e); broadcastError("麥克風重設失敗"); isRunning.set(false); break
                             }
                             continue
                         }
@@ -147,21 +151,17 @@ class ChunkedAudioRecorder(private val context: Context) {
                     val samplesInRead = read / bytesPerSample
 
                     if (!isPaused) {
-                        // 常規軌：相對此檔的 PTS
                         currentEncoder?.let { enc ->
                             val ptsUs = (totalSamples - currentEncoderStartSamples) * 1_000_000L / sampleRate
                             enc.encode(buffer, 0, read, ptsUs)
                         }
-                        // Bookmark 軌：相對 bookmark encoder 的 PTS（接續 pre-roll）
                         bookmarkEncoder?.let { be ->
                             val relSamples = bookmarkPreRollSamples + (totalSamples - bookmarkStartSamples)
                             val ptsUs = relSamples * 1_000_000L / sampleRate
                             be.encode(buffer, 0, read, ptsUs)
                         }
                     }
-                    // 環狀緩衝：不論暫停與否都持續填入，讓 pre-roll 永遠可用
                     bookmarkBuffer.write(buffer, read)
-
                     totalSamples += samplesInRead
 
                     if (shouldRotate.compareAndSet(true, false) && !isPaused) {
@@ -171,13 +171,13 @@ class ChunkedAudioRecorder(private val context: Context) {
                 }
                 timerJob.cancel()
             } catch (e: Exception) {
-                Log.e(TAG, "主迴圈例外", e)
-                broadcastError("錄音迴圈崩潰: ${e.message}")
+                Log.e(TAG, "錄音主迴圈異常", e)
+                broadcastError("錄音過程中斷: ${e.message}")
             } finally {
                 cleanup()
             }
         }
-        Log.d(TAG, "已啟動")
+        Log.d(TAG, "錄音已啟動")
     }
 
     private fun initAudioRecord(source: AudioRouteManager.AudioSource?) {
@@ -208,7 +208,8 @@ class ChunkedAudioRecorder(private val context: Context) {
         }
         val device = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == targetType }
         record.preferredDevice = device
-        if (device != null) Log.i(TAG, "路由: ${device.productName}") else Log.w(TAG, "裝置不存在，使用預設")
+        if (device != null) Log.i(TAG, "切換音源裝置: ${device.productName}")
+        else Log.w(TAG, "未找到指定裝置 $targetType，使用預設")
     }
 
     fun getAudioRecord(): AudioRecord? = audioRecord
@@ -227,7 +228,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 f?.let { enqueueIfValid(it) }
             }
         }
-        Log.d(TAG, "已暫停")
+        Log.d(TAG, "已暫停錄音")
     }
 
     fun resume() {
@@ -235,49 +236,81 @@ class ChunkedAudioRecorder(private val context: Context) {
         isPaused = false
         currentState = State.RECORDING
         scope.launch { rotateMutex.withLock { rotateEncoderInternal() } }
-        Log.d(TAG, "已繼續")
+        Log.d(TAG, "已恢復錄音")
     }
 
     fun forceRotateChunk() { if (isRunning.get() && !isPaused) shouldRotate.set(true) }
 
-    fun triggerBookmark(): File? {
-        val dir = recordingsDir ?: return null
-        if (bookmarkJob?.isActive == true) return null
+    /**
+     * 觸發 Bookmark（非同步）。
+     *
+     * 重要：encoder 啟動與 pre-roll 傾倒（可能數十 MB、上千次編碼迭代）
+     * 一律在背景協程執行。若同步執行會卡住呼叫端執行緒
+     * （Service.onStartCommand 在主執行緒上），造成 ANR。
+     *
+     * @param onResult 完成時回呼，失敗為 null。在背景執行緒呼叫。
+     */
+    fun triggerBookmark(onResult: (File?) -> Unit) {
+        if (!isRunning.get()) { onResult(null); return }
+        val dir = recordingsDir ?: run { onResult(null); return }
+        // 同一時間只允許一個 Bookmark
+        if (!bookmarkBusy.compareAndSet(false, true)) {
+            Log.w(TAG, "已有 Bookmark 進行中，忽略本次")
+            onResult(null); return
+        }
+
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val file = File(dir, "BOOKMARK_${timestamp}.aac")
         val channels = if (settings.isMono) 1 else 2
         val bytesPerSample = channels * 2
-        val newEncoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file)
-        return try {
-            newEncoder.start()
-            // 先把環狀緩衝（前 N 分鐘）零拷貝倒入
-            var dumped = 0L
-            bookmarkBuffer.dumpTo(settings.sampleRate, channels) { buf, off, len, pts ->
-                newEncoder.encode(buf, off, len, pts)
-                dumped += len / bytesPerSample
-            }
-            bookmarkPreRollSamples = dumped
-            bookmarkStartSamples = totalSamples
-            bookmarkFile = file
-            bookmarkEncoder = newEncoder
-            // 後 M 分鐘由主迴圈持續餵入，到時停止
-            bookmarkJob = scope.launch {
-                delay(POST_ROLL_SECONDS * 1000L)
-                rotateMutex.withLock {
-                    val enc = bookmarkEncoder
-                    val f = bookmarkFile
-                    bookmarkEncoder = null
-                    bookmarkFile = null
-                    try { enc?.stop() } catch (_: Exception) {}
-                    f?.let { enqueueIfValid(it) }
+
+        scope.launch {
+            var ok = false
+            try {
+                val newEncoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file)
+                newEncoder.start()
+
+                // 快照在鎖內、編碼在鎖外；此處整段都在背景協程
+                var dumped = 0L
+                bookmarkBuffer.dumpTo { buf, off, len, pts ->
+                    newEncoder.encode(buf, off, len, pts)
+                    dumped += len / bytesPerSample
                 }
+
+                rotateMutex.withLock {
+                    bookmarkPreRollSamples = dumped
+                    bookmarkStartSamples = totalSamples
+                    bookmarkFile = file
+                    bookmarkEncoder = newEncoder   // 之後由錄音迴圈持續餵入
+                }
+
+                bookmarkJob = scope.launch {
+                    try {
+                        delay(POST_ROLL_SECONDS * 1000L)
+                    } finally {
+                        rotateMutex.withLock {
+                            val enc = bookmarkEncoder
+                            val f = bookmarkFile
+                            bookmarkEncoder = null
+                            bookmarkFile = null
+                            try { enc?.stop() } catch (_: Exception) {}
+                            f?.let { enqueueIfValid(it) }
+                        }
+                        bookmarkBusy.set(false)
+                    }
+                }
+
+                ok = true
+                Log.i(TAG, "Bookmark 已觸發: ${file.name} (pre-roll $dumped samples)")
+                onResult(file)
+            } catch (e: Exception) {
+                Log.e(TAG, "Bookmark 觸發失敗", e)
+                rotateMutex.withLock { bookmarkEncoder = null; bookmarkFile = null }
+                onResult(null)
+            } finally {
+                // 成功時由 bookmarkJob 的 finally 負責解鎖旗標
+                if (!ok) bookmarkBusy.set(false)
             }
-            Log.i(TAG, "Bookmark 已觸發: ${file.name} (pre-roll ${dumped} samples)")
-            file
-        } catch (e: Exception) {
-            Log.e(TAG, "Bookmark 觸發失敗", e)
-            bookmarkEncoder = null; bookmarkFile = null
-            null
         }
     }
 
@@ -289,10 +322,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         }
     }
 
-    /**
-     * Double Buffer 分段：先啟動新 encoder，成功後才替換並停止舊 encoder，零空窗。
-     * 注意：呼叫者必須已持有 rotateMutex（或處於尚無並行的啟動階段）。
-     */
+    /** 呼叫端必須已持有 rotateMutex。 */
     private suspend fun rotateEncoderInternal() {
         val dir = recordingsDir ?: return
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
@@ -307,7 +337,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         try {
             newEncoder.start()
         } catch (e: Exception) {
-            Log.e(TAG, "新 Encoder 啟動失敗，保留舊 Encoder", e)
+            Log.e(TAG, "新 Encoder 建立失敗，沿用舊 Encoder", e)
             return
         }
 
@@ -315,11 +345,10 @@ class ChunkedAudioRecorder(private val context: Context) {
         val oldFile = lastFile
         currentEncoder = newEncoder
         lastFile = newFile
-        currentEncoderStartSamples = totalSamples   // 新檔 PTS 從 0
+        currentEncoderStartSamples = totalSamples
         chunkIndex++
 
-        // 停止舊 encoder（在鎖外亦可，但這裡已在鎖內，時間很短）
-        try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止例外", e) }
+        try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止異常", e) }
         oldFile?.let { enqueueIfValid(it) }
     }
 
@@ -327,9 +356,8 @@ class ChunkedAudioRecorder(private val context: Context) {
         if (!isRunning.getAndSet(false)) return
         currentState = State.IDLE
         isPaused = false
-        // 解除 read() 阻塞
         try { audioRecord?.stop() } catch (_: Exception) {}
-        // 非阻塞：等待錄音協程結束後自然觸發 finally -> cleanup()
+        // 非阻塞：等錄音協程自然結束後 cleanup()
         scope.launch {
             try { recordJob?.join() } catch (_: Exception) {}
             cleanup()
@@ -346,11 +374,13 @@ class ChunkedAudioRecorder(private val context: Context) {
             lastFile = null
 
             bookmarkJob?.cancel()
+            bookmarkJob = null
             val bmEnc = bookmarkEncoder
             bookmarkEncoder = null
             try { bmEnc?.stop() } catch (_: Exception) {}
             bookmarkFile?.let { enqueueIfValid(it) }
             bookmarkFile = null
+            bookmarkBusy.set(false)
 
             try { audioRecord?.stop() } catch (_: Exception) {}
             try { audioRecord?.release() } catch (_: Exception) {}
@@ -358,7 +388,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             streamingServer = null
         } finally {
             scope.cancel()
-            Log.d(TAG, "資源已釋放")
+            Log.d(TAG, "資源釋放完成")
         }
     }
 
@@ -372,7 +402,8 @@ class ChunkedAudioRecorder(private val context: Context) {
 
     companion object {
         private const val TAG = "ChunkedAudioRecorder"
-        private const val PRE_ROLL_SECONDS = 180   // Bookmark 前 3 分鐘
-        private const val POST_ROLL_SECONDS = 420  // Bookmark 後 7 分鐘
+        private const val PRE_ROLL_SECONDS = 180   // 前 3 分鐘
+        private const val POST_ROLL_SECONDS = 420  // 後 7 分鐘
+        private const val MAX_RETRY = 5
     }
 }

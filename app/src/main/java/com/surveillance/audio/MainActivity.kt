@@ -17,7 +17,6 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
-import java.io.File
 import java.net.NetworkInterface
 
 class MainActivity : AppCompatActivity() {
@@ -52,7 +51,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     "bookmark" -> {
                         val path = intent.getStringExtra("extra")
-                        Toast.makeText(this@MainActivity, "重點已標記: $path", Toast.LENGTH_SHORT).show()
+                        val name = path?.substringAfterLast('/') ?: ""
+                        Toast.makeText(this@MainActivity, "重點已標記: $name", Toast.LENGTH_SHORT).show()
+                    }
+                    "bookmark_failed" -> {
+                        val msg = intent.getStringExtra("extra") ?: "Bookmark 建立失敗"
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
