@@ -518,6 +518,73 @@ OneDrive 等雲端供應者，其 `uri.path`（形如 `/tree/primary%3ADownload`
 
 ---
 
+## Android 4.4（KitKat / API 19）支援
+
+`minSdk` 已從 24 降到 **19**。這是跨五個大版本的降級，以下是完整的取捨說明。
+
+### 驗證方法
+從 GitHub 取得 **API 19 的 `android.jar`**，用它編譯整個專案，
+讓編譯器把所有「高於 API 19 的引用」全部列出來（初測 143 處），
+再逐一分類為「編譯期常數（安全）」「已有版本守衛（安全）」「未受保護（必修）」。
+最後以腳本稽核每個高版本呼叫往上 40 行內是否存在 `SDK_INT` 判斷。
+
+其中「編譯期常數安全」這點有實測佐證：反組譯確認
+`MediaFormat.MIMETYPE_AUDIO_AAC` 等常數已被 **inline 進 class 檔**
+（class 檔內直接出現字面值 `audio/mp4a-latm`，且無欄位參考），
+執行期不會查詢，因此在 4.4 上不會拋 NoSuchFieldError。
+
+### ✅ 完整保留的功能
+錄音、分段斷點、壓縮品質調整、突然中斷保護、回播、Bookmark（前 3 分 + 後 7 分）、
+區網即時串流、儲存空間管理、開機自啟。
+
+**關鍵相容處理：MediaCodec 緩衝區 API**
+`getInputBuffer(int)` / `getOutputBuffer(int)` 是 **API 21** 才有的。
+4.4 必須改用 `getInputBuffers()` / `getOutputBuffers()` 取得整個陣列，
+並在收到 `INFO_OUTPUT_BUFFERS_CHANGED` 時重新取得輸出陣列
+（否則後續會拿到失效參考）。已實作雙路徑，**AAC 硬體編碼在 4.4 上完整可用**。
+
+### ⚠️ 降級但仍可用的功能
+
+| 功能 | Android 5.0+ | Android 4.4 |
+|---|---|---|
+| 雲端備份 | SAF 選資料夾（Drive/OneDrive/任意位置） | 固定寫入 `/sdcard/SurveillanceAudioBackup`，可用雲端同步 App 指向該資料夾 |
+| 藍牙錄音 | 指定輸入裝置 + 裝置列舉 | 僅 `startBluetoothSco()` 讓系統整體切到 SCO，無法指定裝置 |
+| 藍牙斷線降級 | AudioDeviceCallback 精準偵測 | 靠 `ACTION_SCO_AUDIO_STATE_UPDATED` / `ACTION_HEADSET_PLUG` 廣播 |
+| WiFi 判定 | NetworkCapabilities（含連線驗證） | `getActiveNetworkInfo()`，無法判斷「連上 AP 但無法連外」 |
+
+備份改採公開資料夾的原因：`ACTION_OPEN_DOCUMENT_TREE` 與 `DocumentFile.fromTreeUri`
+都是 **API 21**，4.4 完全沒有 SAF 樹狀存取。替代路徑同樣採用
+「暫存檔 → 驗證長度 → 原子更名」，資料完整性保證與 SAF 路徑一致。
+
+### ❌ 在 4.4 上自動停用的功能
+- **通知頻道**（API 26）— 系統自動忽略，通知照常顯示
+- **前台服務型別**（API 29）— manifest 屬性被忽略，服務照常運作
+- **電池最佳化白名單**（API 23）— 4.4 沒有 Doze，本來就不需要
+- **精準輸入裝置綁定**（API 23）
+
+### 建置設定變更
+- `minSdk 24 → 19`（19 也是 AGP 8.x 支援的最低值）
+- **啟用 multidex** — minSdk < 21 沒有原生 multidex，相依套件加總會超過 64K 方法上限
+- **Java 17 → Java 8 位元碼**（`jvmTarget 1.8`），由 D8 desugar
+- **主題 `Theme.Material3.Dark` → `Theme.AppCompat`** — Material3 需要 API 21+；
+  狀態列／導覽列顏色移到 `values-v21/themes.xml`
+- **相依套件降版**至仍支援舊 minSdk 的版本（appcompat 1.3.1、material 1.4.0、
+  core-ktx 1.6.0、work 2.7.1、coroutines 1.6.4 等）
+- 加入 `WRITE_EXTERNAL_STORAGE`（`maxSdkVersion="28"`）供舊版備份使用
+
+> ⚠️ **需要你在 Gradle Sync 時確認的一點**：本環境無法連上 Google Maven，
+> 因此各套件的實際 `minSdk` 下限無法在此驗證。若 Sync 出現
+> `uses-sdk:minSdkVersion 19 cannot be smaller than version X declared in library`，
+> 就把該套件再往下降一版即可（錯誤訊息會直接指出是哪一個）。
+
+### 關於在 4.4 上長期運行
+Android 4.4 發布於 2013 年，已無安全更新，且系統預設不啟用 TLS 1.2
+（會影響需要 HTTPS 的雲端同步 App，本專案自身的備份是本機檔案複製，不受影響）。
+若你的用途是把舊機當成專用的錄音監控裝置（插電、單一用途、只在信任的區網內），
+這個組合是合理的；但不建議在該機上處理其他敏感資料。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

@@ -1,7 +1,9 @@
 <resources>
-<style name="Theme.SurveillanceAudio" parent="Theme.Material3.Dark.NoActionBar">
-<item name="colorPrimary">@color/purple_500</item><item name="colorPrimaryVariant">@color/purple_700</item>
-<item name="colorOnPrimary">@color/white</item><item name="colorSecondary">@color/teal_200</item>
-<item name="android:statusBarColor">@color/dark_bg</item><item name="android:navigationBarColor">@color/dark_bg</item>
-<item name="android:windowBackground">@color/dark_bg</item>
-</style></resources>
+    <!-- Material3 主題需要 API 21+，minSdk 19 必須使用 AppCompat 系列 -->
+    <style name="Theme.SurveillanceAudio" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">@color/purple_500</item>
+        <item name="colorPrimaryDark">@color/purple_700</item>
+        <item name="colorAccent">@color/teal_200</item>
+        <item name="android:windowBackground">@color/dark_bg</item>
+    </style>
+</resources>

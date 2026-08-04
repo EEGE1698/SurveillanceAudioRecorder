@@ -7,10 +7,13 @@ android {
     compileSdk 34
     defaultConfig {
         applicationId "com.surveillance.audio"
-        minSdk 24
+        // Android 4.4 KitKat。19 也是 AGP 8.x 支援的最低值。
+        minSdk 19
         targetSdk 34
         versionCode 1
         versionName "1.0.0"
+        // minSdk < 21 沒有原生 multidex，相依函式庫加總會超過 64K 方法上限
+        multiDexEnabled true
     }
     buildTypes {
         release {
@@ -19,24 +22,33 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        // 對 minSdk 19 使用 Java 8 位元碼最穩妥（由 D8 desugar）
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
     }
-    kotlinOptions { jvmTarget = '17' }
+    kotlinOptions { jvmTarget = '1.8' }
     buildFeatures { buildConfig true }
+    lint {
+        // 使用 Compat 集中處理版本分支，個別呼叫點的 NewApi 誤報予以關閉
+        disable 'GradleDependency'
+    }
 }
 dependencies {
-    implementation 'androidx.core:core-ktx:1.12.0'
-    implementation 'androidx.appcompat:appcompat:1.6.1'
-    implementation 'com.google.android.material:material:1.11.0'
+    // ⚠ 以下版本刻意選用仍支援 minSdk 14~19 的較舊版；
+    //   若 Gradle Sync 出現 "uses-sdk:minSdkVersion 19 cannot be smaller than version X"，
+    //   代表該套件已提高下限，需再往下調整版本（詳見 BUILD_README）。
+    implementation 'androidx.multidex:multidex:2.0.1'
+    implementation 'androidx.core:core-ktx:1.6.0'
+    implementation 'androidx.appcompat:appcompat:1.3.1'
+    implementation 'com.google.android.material:material:1.4.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
-    implementation 'androidx.preference:preference-ktx:1.2.1'
-    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'androidx.preference:preference-ktx:1.1.1'
+    implementation 'androidx.recyclerview:recyclerview:1.2.1'
     implementation 'androidx.cardview:cardview:1.0.0'
-    implementation 'androidx.coordinatorlayout:coordinatorlayout:1.2.0'
+    implementation 'androidx.coordinatorlayout:coordinatorlayout:1.1.0'
     implementation 'androidx.documentfile:documentfile:1.0.1'
-    implementation 'androidx.work:work-runtime-ktx:2.9.0'
+    implementation 'androidx.work:work-runtime-ktx:2.7.1'
     implementation 'org.nanohttpd:nanohttpd:2.3.1'
-    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
-    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.3.1'
 }

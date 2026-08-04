@@ -48,7 +48,7 @@ class BootReceiver : BroadcastReceiver() {
             val pi = android.app.PendingIntent.getActivity(
                 context, 0,
                 Intent(context, MainActivity::class.java),
-                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                Compat.pendingIntentFlags()
             )
             val n = NotificationCompat.Builder(context, SurveillanceApp.CHANNEL_ID)
                 .setContentTitle("開機自動錄音未啟動")

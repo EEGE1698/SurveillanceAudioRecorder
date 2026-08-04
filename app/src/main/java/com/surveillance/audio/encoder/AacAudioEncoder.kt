@@ -1,9 +1,14 @@
+@file:Suppress("DEPRECATION")  // API 19/20 的 MediaCodec 緩衝區 API 為必要相容路徑
+
 package com.surveillance.audio.encoder
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
+import com.surveillance.audio.Compat
+import java.nio.ByteBuffer
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -30,6 +35,15 @@ class AacAudioEncoder(
 
     /** 保護 MediaCodec 不被跨執行緒並發存取 */
     private val codecLock = Any()
+
+    /**
+     * API 19/20 沒有 getInputBuffer(int)/getOutputBuffer(int)（API 21 才有），
+     * 必須改用 getInputBuffers()/getOutputBuffers() 取得整個陣列。
+     * 輸出陣列在收到 INFO_OUTPUT_BUFFERS_CHANGED 時必須重新取得。
+     */
+    private val legacyBuffers = !Compat.hasIndexedCodecBuffers
+    private var legacyInputBuffers: Array<ByteBuffer>? = null
+    private var legacyOutputBuffers: Array<ByteBuffer>? = null
 
     private val profile = 2 // AAC LC
     private val freqIdx = when (sampleRate) {
@@ -59,9 +73,21 @@ class AacAudioEncoder(
                 configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 start()
             }
+            if (legacyBuffers) {
+                @Suppress("DEPRECATION")
+                legacyInputBuffers = mediaCodec?.inputBuffers
+                @Suppress("DEPRECATION")
+                legacyOutputBuffers = mediaCodec?.outputBuffers
+            }
             isActive = true
         }
     }
+
+    private fun inputBufferAt(codec: MediaCodec, index: Int): ByteBuffer? =
+        if (legacyBuffers) legacyInputBuffers?.getOrNull(index) else codec.getInputBuffer(index)
+
+    private fun outputBufferAt(codec: MediaCodec, index: Int): ByteBuffer? =
+        if (legacyBuffers) legacyOutputBuffers?.getOrNull(index) else codec.getOutputBuffer(index)
 
     /** 相容呼叫：從 offset 0 開始。 */
     fun encode(buffer: ByteArray, length: Int, ptsUs: Long) = encode(buffer, 0, length, ptsUs)
@@ -85,7 +111,7 @@ class AacAudioEncoder(
                     val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
                     if (inputIndex >= 0) {
                         starvedRetries = 0
-                        val input = codec.getInputBuffer(inputIndex)
+                        val input = inputBufferAt(codec, inputIndex)
                         if (input != null) {
                             input.clear()
                             val toWrite = minOf(length - bytesWritten, input.remaining())
@@ -134,7 +160,7 @@ class AacAudioEncoder(
                 for (attempt in 0 until MAX_EOS_SEND_ATTEMPTS) {
                     val idx = codec.dequeueInputBuffer(EOS_INPUT_TIMEOUT_US)
                     if (idx >= 0) {
-                        codec.getInputBuffer(idx)?.clear()
+                        inputBufferAt(codec, idx)?.clear()
                         codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         eosSent = true
                         break
@@ -157,6 +183,8 @@ class AacAudioEncoder(
             try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
             mediaCodec = null
             outputStream = null
+            legacyInputBuffers = null
+            legacyOutputBuffers = null
         }
     }
 
@@ -186,7 +214,7 @@ class AacAudioEncoder(
                         codec.releaseOutputBuffer(outputIndex, false)
                         continue
                     }
-                    val outputBuffer = codec.getOutputBuffer(outputIndex)
+                    val outputBuffer = outputBufferAt(codec, outputIndex)
                     if (outputBuffer == null) {
                         codec.releaseOutputBuffer(outputIndex, false)
                         continue
@@ -232,6 +260,13 @@ class AacAudioEncoder(
                 }
 
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> { /* AAC 無需處理 */ }
+
+                // 僅 API < 21 會回報此值；收到後必須重新取得輸出緩衝陣列，
+                // 否則後續 outputBufferAt() 會拿到失效的參考。
+                @Suppress("DEPRECATION")
+                outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                    if (legacyBuffers) legacyOutputBuffers = codec.outputBuffers
+                }
                 else -> return
             }
         }

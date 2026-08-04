@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
+import com.surveillance.audio.Compat
 
 class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -43,6 +44,14 @@ class SettingsActivity : AppCompatActivity() {
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.preferences, rootKey)
+            // Android 4.4 沒有 SAF 資料夾選擇器，改為顯示固定備份路徑且不可點選
+            if (!Compat.hasStorageAccessFramework) {
+                findPreference<Preference>("backup_folder")?.apply {
+                    summary = "此系統版本備份至：${Compat.legacyBackupDir().absolutePath}\n（可用雲端同步 App 指向此資料夾）"
+                    setOnPreferenceClickListener { true }
+                }
+                return
+            }
             findPreference<Preference>("backup_folder")?.setOnPreferenceClickListener {
                 try { folderPicker.launch(null) } catch (e: Exception) {
                     Toast.makeText(requireContext(), "無法開啟資料夾選擇器", Toast.LENGTH_SHORT).show()

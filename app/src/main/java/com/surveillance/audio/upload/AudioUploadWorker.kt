@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import androidx.work.*
+import com.surveillance.audio.Compat
 import com.surveillance.audio.SettingsManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,6 +53,12 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         if (file.absolutePath in settings.activeRecordingPaths) {
             Log.i(TAG, "檔案錄製中，稍後再傳：${file.name}")
             return Result.retry()
+        }
+
+        // Android 4.4 沒有 SAF 樹狀存取（ACTION_OPEN_DOCUMENT_TREE 為 API 21），
+        // 改為複製到公開外部儲存的固定資料夾，使用者可讓任何雲端同步 App 指向它。
+        if (!Compat.hasStorageAccessFramework) {
+            return withContext(Dispatchers.IO) { legacyBackup(file) }
         }
 
         val folderUriStr = settings.backupFolderUri ?: run {
@@ -127,6 +134,54 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 try { partFile?.delete() } catch (_: Exception) {}
                 Result.retry()
             }
+        }
+    }
+
+    /**
+     * API 19/20 的備份路徑：直接寫檔到公開資料夾。
+     * 一樣採「暫存檔 → 驗證長度 → 原子更名」，語意與 SAF 路徑一致。
+     */
+    private fun legacyBackup(file: File): Result {
+        return try {
+            val dir = Compat.legacyBackupDir()
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.e(TAG, "無法建立備份資料夾：${dir.absolutePath}")
+                return Result.retry()
+            }
+            val expected = file.length()
+            val target = File(dir, file.name)
+            if (target.exists() && target.length() == expected) return Result.success()
+
+            val part = File(dir, file.name + PART_SUFFIX)
+            if (part.exists()) part.delete()
+
+            try {
+                file.inputStream().use { input ->
+                    part.outputStream().use { out -> input.copyTo(out, COPY_BUFFER) }
+                }
+            } catch (e: java.io.IOException) {
+                Log.e(TAG, "寫入失敗（可能是空間不足）：${e.message}")
+                part.delete()
+                return Result.retry()
+            }
+
+            if (part.length() != expected) {
+                Log.e(TAG, "長度不符（預期 $expected，實得 ${part.length()}），刪除暫存檔重試")
+                part.delete()
+                return Result.retry()
+            }
+            if (target.exists()) target.delete()
+            if (!part.renameTo(target)) {
+                Log.e(TAG, "更名失敗：${file.name}")
+                part.delete()
+                return Result.retry()
+            }
+            Log.d(TAG, "備份成功（公開資料夾）: ${file.name}")
+            Result.success()
+        } catch (e: SecurityException) {
+            Log.e(TAG, "缺少外部儲存寫入權限", e); Result.failure()
+        } catch (e: Exception) {
+            Log.e(TAG, "備份失敗: ${file.name}", e); Result.retry()
         }
     }
 

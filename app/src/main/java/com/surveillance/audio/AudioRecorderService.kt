@@ -170,7 +170,7 @@ class AudioRecorderService : Service() {
             Log.e(TAG, "無法取得錄音目錄")
             broadcastStatus("fatal", "無法取得儲存目錄，請檢查儲存空間")
             isRecording.set(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            Compat.stopForegroundCompat(this)
             stopSelf()
             return
         }
@@ -299,7 +299,7 @@ class AudioRecorderService : Service() {
         try {
             val pi = PendingIntent.getActivity(
                 this, 2, Intent(this, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                Compat.pendingIntentFlags()
             )
             val n = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
                 .setContentTitle("錄音已中斷")
@@ -371,7 +371,7 @@ class AudioRecorderService : Service() {
         streamingServer?.shutdown(); streamingServer = null
         SettingsManager(this).streamingToken = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
-        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+        Compat.stopForegroundCompat(this); stopSelf()
         broadcastStatus("idle")
     }
 
@@ -385,8 +385,8 @@ class AudioRecorderService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags())
+        val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, Compat.pendingIntentFlags())
         return NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentTitle("監聽錄音進行中").setContentText("背景錄音與即時串流運作中")

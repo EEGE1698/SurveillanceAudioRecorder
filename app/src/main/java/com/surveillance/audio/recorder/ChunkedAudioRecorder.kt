@@ -10,6 +10,7 @@ import android.media.MediaRecorder
 import android.util.Log
 import com.surveillance.audio.AudioRouteManager
 import com.surveillance.audio.CircularPcmBuffer
+import com.surveillance.audio.Compat
 import com.surveillance.audio.SettingsManager
 import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.streaming.AudioStreamingServer
@@ -231,6 +232,13 @@ class ChunkedAudioRecorder(private val context: Context) {
 
     private fun applyPreferredDevice(record: AudioRecord, source: AudioRouteManager.AudioSource?) {
         source ?: return
+        // AudioDeviceInfo / getDevices / preferredDevice 皆為 API 23。
+        // Android 4.4 無法指定輸入裝置，藍牙改由 AudioRouteManager 的
+        // legacy startBluetoothSco() 讓系統整體切到 SCO 路徑。
+        if (!Compat.hasAudioDeviceApi) {
+            Log.i(TAG, "系統版本過舊，無法指定輸入裝置，使用系統預設")
+            return
+        }
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val targetType = when (source) {
             AudioRouteManager.AudioSource.BLUETOOTH_SCO -> AudioDeviceInfo.TYPE_BLUETOOTH_SCO

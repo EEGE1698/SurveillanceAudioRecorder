@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.surveillance.audio.Compat
 
 /**
  * 音訊輸入路由管理。
@@ -38,8 +39,10 @@ class AudioRouteManager(private val context: Context) {
     /** 由 Service 設定：路由失效時要拿哪個 AudioRecord 來重新綁定 */
     var audioRecordProvider: (() -> AudioRecord?)? = null
 
-    private var deviceCallback: AudioDeviceCallback? = null
-    private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
+    // 型別刻意用 Any?：避免舊版 Dalvik 在載入本類別時就去解析
+    // API 23 才存在的 AudioDeviceCallback。實際使用處已有版本守衛。
+    private var deviceCallback: Any? = null
+    private var commDeviceListener: Any? = null
     private var monitoring = false
 
     // ───────────────────────── 監聽 ─────────────────────────
@@ -47,6 +50,15 @@ class AudioRouteManager(private val context: Context) {
     fun startMonitoring() {
         if (monitoring) return
         monitoring = true
+
+        // AudioDeviceCallback 需 API 23。API 19/20 沒有裝置列舉能力，
+        // 只能靠 Service 已註冊的 ACTION_SCO_AUDIO_STATE_UPDATED /
+        // ACTION_HEADSET_PLUG 系統廣播偵測拔除。
+        if (!Compat.hasAudioDeviceApi) {
+            Log.i(TAG, "系統版本過舊，改由系統廣播偵測音源變化")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) registerCommDeviceListener()
+            return
+        }
 
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) {
@@ -70,6 +82,11 @@ class AudioRouteManager(private val context: Context) {
             Log.e(TAG, "註冊 AudioDeviceCallback 失敗", e)
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) registerCommDeviceListener()
+        Log.d(TAG, "路由監聽已啟動")
+    }
+
+    private fun registerCommDeviceListener() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
                 if (currentSource != AudioSource.BLUETOOTH_SCO) return@OnCommunicationDeviceChangedListener
@@ -85,19 +102,20 @@ class AudioRouteManager(private val context: Context) {
                 Log.e(TAG, "註冊 OnCommunicationDeviceChangedListener 失敗", e)
             }
         }
-        Log.d(TAG, "路由監聽已啟動")
     }
 
     fun stopMonitoring() {
         if (!monitoring) return
         monitoring = false
-        deviceCallback?.let {
-            try { audioManager.unregisterAudioDeviceCallback(it) } catch (_: Exception) {}
+        if (Compat.hasAudioDeviceApi) {
+            (deviceCallback as? AudioDeviceCallback)?.let {
+                try { audioManager.unregisterAudioDeviceCallback(it) } catch (_: Exception) {}
+            }
         }
         deviceCallback = null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            commDeviceListener?.let {
+            (commDeviceListener as? AudioManager.OnCommunicationDeviceChangedListener)?.let {
                 try { audioManager.removeOnCommunicationDeviceChangedListener(it) } catch (_: Exception) {}
             }
         }
@@ -173,6 +191,11 @@ class AudioRouteManager(private val context: Context) {
 
     private fun bindDevice(record: AudioRecord?, type: Int) {
         if (record == null) return
+        if (!Compat.hasAudioDeviceApi) {
+            // API 19/20 無法指定輸入裝置；藍牙靠 startBluetoothSco() 讓系統改走 SCO，
+            // 其餘情況使用系統預設輸入。
+            return
+        }
         try {
             val target = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
                 .firstOrNull { it.type == type }
@@ -190,7 +213,11 @@ class AudioRouteManager(private val context: Context) {
             AudioSource.WIRED_HEADSET -> AudioDeviceInfo.TYPE_WIRED_HEADSET
             else -> return
         }
-        val stillPresent = try {
+        val stillPresent = if (!Compat.hasAudioDeviceApi) {
+            // 無法列舉裝置：能走到 autoFallback 代表已收到拔除／SCO 斷線廣播，
+            // 直接視為不存在並降級。
+            false
+        } else try {
             audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).any { it.type == targetType }
         } catch (e: Exception) { false }
 
