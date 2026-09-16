@@ -2,6 +2,20 @@
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <PreferenceCategory android:title="儲存位置">
+        <ListPreference
+            android:key="storage_location"
+            android:title="錄音存放位置"
+            android:entries="@array/storage_location_entries"
+            android:entryValues="@array/storage_location_values"
+            android:defaultValue="music"
+            app:useSimpleSummaryProvider="true"/>
+        <Preference
+            android:key="custom_folder"
+            android:title="選擇自訂資料夾"
+            android:summary="存放位置選「自訂資料夾」時生效"/>
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="音質設定">
         <ListPreference
             android:key="sample_rate"

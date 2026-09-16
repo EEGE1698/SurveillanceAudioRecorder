@@ -42,8 +42,39 @@ class SettingsActivity : AppCompatActivity() {
             }
         }
 
+        // 錄音存放位置的資料夾選擇器（與雲端備份資料夾是不同用途）
+        private val storageFolderPicker = registerForActivityResult(
+            ActivityResultContracts.OpenDocumentTree()
+        ) { uri: Uri? ->
+            if (uri != null) {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                try { requireContext().contentResolver.takePersistableUriPermission(uri, flags) } catch (_: Exception) {}
+                SettingsManager(requireContext()).apply {
+                    customFolderUri = uri.toString()
+                    storageLocation = "custom"   // 選了就直接切過去，符合直覺
+                }
+                updateStorageFolderSummary()
+                Toast.makeText(requireContext(), "已設定存放資料夾，新錄音將存於此", Toast.LENGTH_LONG).show()
+            }
+        }
+
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.preferences, rootKey)
+
+            findPreference<Preference>("custom_folder")?.apply {
+                if (!Compat.hasStorageAccessFramework) {
+                    summary = "此系統版本不支援自訂資料夾，請改用音樂資料夾"
+                    setOnPreferenceClickListener { true }
+                } else {
+                    setOnPreferenceClickListener {
+                        try { storageFolderPicker.launch(null) } catch (e: Exception) {
+                            Toast.makeText(requireContext(), "無法開啟資料夾選擇器", Toast.LENGTH_SHORT).show()
+                        }
+                        true
+                    }
+                }
+            }
+            updateStorageFolderSummary()
             // Android 4.4 沒有 SAF 資料夾選擇器，改為顯示固定備份路徑且不可點選
             if (!Compat.hasStorageAccessFramework) {
                 findPreference<Preference>("backup_folder")?.apply {
@@ -59,6 +90,14 @@ class SettingsActivity : AppCompatActivity() {
                 true
             }
             updateBackupSummary()
+        }
+
+        private fun updateStorageFolderSummary() {
+            if (!Compat.hasStorageAccessFramework) return
+            val uri = SettingsManager(requireContext()).customFolderUri
+            findPreference<Preference>("custom_folder")?.summary =
+                if (uri == null) "尚未設定（點擊選擇任意資料夾）"
+                else "目前：${Uri.parse(uri).lastPathSegment ?: uri}"
         }
 
         private fun updateBackupSummary() {

@@ -56,6 +56,11 @@ class StorageManager(private val context: Context) {
         }
     }
 
+    /**
+     * 保留政策只作用於 App 私有暫存區。
+     * 使用者選定的位置（音樂資料夾／自訂資料夾）屬其自行管理，
+     * 擅自刪除他看得到、可能已另作他用的檔案是不能接受的。
+     */
     fun runRetentionPolicy() {
         cleanupOldRecordings()
         cleanupByStorageLimit()

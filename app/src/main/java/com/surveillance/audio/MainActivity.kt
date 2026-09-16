@@ -178,14 +178,16 @@ class MainActivity : AppCompatActivity() {
     private fun updateStorageInfo() {
         val dir = getExternalFilesDir("recordings")
         Thread {
-            val files = dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
-            val total = files.sumOf { it.length() }
+            val store = com.surveillance.audio.storage.StoreFactory.create(this)
+            val entries = store.list()
+            val total = entries.sumOf { it.sizeBytes }
+            val staged = (dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()).size
             // 一併顯示真實路徑：錄音存在 /Android/data/... ，
             // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
             val text = String.format(
-                "%.2f MB (%d 個檔案)\n存放於 %s\n（檔案總管看不到此目錄，請用「錄音紀錄」匯出）",
-                total / (1024.0 * 1024.0), files.size,
-                dir?.absolutePath ?: "(無法存取外部儲存)"
+                "%.2f MB (%d 個檔案)\n存放於 %s%s",
+                total / (1024.0 * 1024.0), entries.size, store.describe(),
+                if (staged > 0) "\n暫存區尚有 $staged 個待發布" else ""
             )
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
         }.start()

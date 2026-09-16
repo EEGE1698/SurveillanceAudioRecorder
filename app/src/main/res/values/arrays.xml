@@ -10,4 +10,12 @@
     <string-array name="storage_values"><item>512</item><item>1024</item><item>2048</item><item>4096</item><item>8192</item><item>0</item></string-array>
     <string-array name="delete_days_entries"><item>7 天</item><item>14 天</item><item>30 天</item><item>90 天</item><item>永不刪除</item></string-array>
     <string-array name="delete_days_values"><item>7</item><item>14</item><item>30</item><item>90</item><item>0</item></string-array>
+    <string-array name="storage_location_entries">
+        <item>音樂資料夾（其他 App 可讀取）</item>
+        <item>自訂資料夾（自由選擇）</item>
+        <item>App 私有目錄（其他 App 讀不到）</item>
+    </string-array>
+    <string-array name="storage_location_values">
+        <item>music</item><item>custom</item><item>app_private</item>
+    </string-array>
 </resources>

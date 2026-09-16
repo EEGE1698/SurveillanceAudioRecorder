@@ -11,6 +11,8 @@ import android.util.Log
 import com.surveillance.audio.AudioRouteManager
 import com.surveillance.audio.CircularPcmBuffer
 import com.surveillance.audio.Compat
+import com.surveillance.audio.storage.AppPrivateStore
+import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.SettingsManager
 import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.streaming.AudioStreamingServer
@@ -508,8 +510,32 @@ class ChunkedAudioRecorder(private val context: Context) {
         } catch (e: Exception) { Log.w(TAG, "更新活動檔案清單失敗", e) }
     }
 
+    /**
+     * 分段收尾：發布到使用者選定的位置，再排入雲端備份。
+     *
+     * 發布成功後會刪除暫存檔——暫存區只是過渡，不長期保留兩份。
+     * 發布失敗則保留暫存檔，由保留政策管理，資料不會因目的地問題而遺失。
+     */
     private fun enqueueIfValid(f: File) {
-        if (f.exists() && f.length() > 0) AudioUploadWorker.enqueue(context, f)
+        if (!f.exists() || f.length() <= 0L) return
+        try {
+            val store = StoreFactory.create(context)
+            if (store is AppPrivateStore) {
+                // 目的地就是暫存區本身，不需搬移
+                AudioUploadWorker.enqueue(context, f)
+                return
+            }
+            if (store.publish(f)) {
+                Log.i(TAG, "已發布至 ${store.describe()}: ${f.name}")
+                AudioUploadWorker.enqueue(context, f)   // 備份仍以暫存檔為來源
+                if (!f.delete()) Log.w(TAG, "暫存檔刪除失敗: ${f.name}")
+            } else {
+                Log.w(TAG, "發布失敗，保留暫存檔待下次重試: ${f.name}")
+                AudioUploadWorker.enqueue(context, f)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "發布流程異常，保留暫存檔", e)
+        }
     }
 
     private fun broadcastError(msg: String) {

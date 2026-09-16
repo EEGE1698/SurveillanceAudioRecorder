@@ -46,6 +46,20 @@ class SettingsManager(context: Context) {
         get() = p.getInt("streaming_port", 8080)
         set(v) = p.edit().putInt("streaming_port", v).apply()
 
+    /**
+     * 錄音最終存放位置：app_private / music / custom。
+     * 預設 music——錄音存在 App 私有目錄其他程式讀不到，
+     * 對錄音 App 而言不是合理的預設值。
+     */
+    var storageLocation: String
+        get() = p.getString("storage_location", "music") ?: "music"
+        set(v) = p.edit().putString("storage_location", v).apply()
+
+    /** 自訂存放資料夾的 SAF URI（storageLocation = custom 時使用）。 */
+    var customFolderUri: String?
+        get() = p.getString("custom_folder_uri", null)
+        set(v) = p.edit().putString("custom_folder_uri", v).apply()
+
     /** SAF 備份資料夾 URI（persistable permission）。null = 尚未設定。 */
     var backupFolderUri: String?
         get() = p.getString("backup_folder_uri", null)

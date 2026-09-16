@@ -8,22 +8,22 @@ import android.widget.TextView
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
-import java.io.File
+import com.surveillance.audio.storage.RecordingEntry
 import java.text.SimpleDateFormat
 import java.util.*
 
 class RecordAdapter(
-    private val onPlay: (File) -> Unit,
-    private val onExport: (File) -> Unit,
-    private val onUpload: (File) -> Unit
-) : ListAdapter<File, RecordAdapter.VH>(Diff()) {
+    private val onPlay: (RecordingEntry) -> Unit,
+    private val onShare: (RecordingEntry) -> Unit,
+    private val onUpload: (RecordingEntry) -> Unit
+) : ListAdapter<RecordingEntry, RecordAdapter.VH>(Diff()) {
 
     class VH(view: View) : RecyclerView.ViewHolder(view) {
         val name: TextView = view.findViewById(R.id.tvFileName)
         val size: TextView = view.findViewById(R.id.tvFileSize)
         val date: TextView = view.findViewById(R.id.tvFileDate)
         val btnPlay: Button = view.findViewById(R.id.btnPlay)
-        val btnExport: Button = view.findViewById(R.id.btnTranscribe)
+        val btnShare: Button = view.findViewById(R.id.btnTranscribe)
         val btnUpload: Button = view.findViewById(R.id.btnUpload)
     }
 
@@ -31,21 +31,20 @@ class RecordAdapter(
         VH(LayoutInflater.from(parent.context).inflate(R.layout.item_record, parent, false))
 
     override fun onBindViewHolder(holder: VH, position: Int) {
-        val file = getItem(position)
-        val mb = file.length() / (1024.0 * 1024.0)
-        holder.name.text = file.name
-        holder.size.text = String.format(Locale.getDefault(), "%.2f MB", mb)
+        val entry = getItem(position)
+        holder.name.text = entry.name
+        holder.size.text = String.format(Locale.getDefault(), "%.2f MB", entry.sizeMb)
         holder.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault())
-            .format(Date(file.lastModified()))
-        holder.btnPlay.setOnClickListener { onPlay(file) }
-        holder.btnExport.setOnClickListener { onExport(file) }
-        holder.btnUpload.setOnClickListener { onUpload(file) }
+            .format(Date(entry.lastModified))
+        holder.btnPlay.setOnClickListener { onPlay(entry) }
+        holder.btnShare.setOnClickListener { onShare(entry) }
+        holder.btnUpload.setOnClickListener { onUpload(entry) }
     }
 
-    class Diff : DiffUtil.ItemCallback<File>() {
-        override fun areItemsTheSame(oldItem: File, newItem: File) =
-            oldItem.absolutePath == newItem.absolutePath
-        override fun areContentsTheSame(oldItem: File, newItem: File) =
-            oldItem.length() == newItem.length() && oldItem.lastModified() == newItem.lastModified()
+    class Diff : DiffUtil.ItemCallback<RecordingEntry>() {
+        override fun areItemsTheSame(oldItem: RecordingEntry, newItem: RecordingEntry) =
+            oldItem.name == newItem.name
+        override fun areContentsTheSame(oldItem: RecordingEntry, newItem: RecordingEntry) =
+            oldItem == newItem
     }
 }
