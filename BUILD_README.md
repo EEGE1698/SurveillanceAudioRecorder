@@ -585,6 +585,65 @@ Android 4.4 發布於 2013 年，已無安全更新，且系統預設不啟用 T
 
 ---
 
+## 第十輪：狀態失步與「檔案找不到」
+
+回報症狀：**通知列顯示錄音中，但 App 主頁顯示「待命」；列表看得到檔案，
+檔案總管卻找不到。**
+
+查證後這是**兩個獨立問題**，都不是「資料遺失」——檔案一直都在。
+
+### 問題一：通知說錄音中、主頁說待命
+
+**成因**：狀態只在「變化的那一刻」廣播一次（`broadcastStatus("recording")`
+只出現在 `startRecording()` 內），而 Activity 進背景時會反註冊接收器。
+若 Activity 在背景被系統回收（長時間錄音時很常見），重建後
+`onResume()` **只註冊接收器、從不查詢目前狀態**，於是畫面停在版面預設的
+「待命」，而服務其實還在錄音。心跳當時也只寫 log，不廣播，所以永遠不會自癒。
+
+**更糟的後果**：按鈕也停在錯誤狀態。畫面顯示「開始」，按下去卻走到
+`if (isRecording.getAndSet(true)) return` 被擋掉，**完全沒有反應**，
+使用者會以為 App 壞了。
+
+**修正**（兩道保險）：
+1. `AudioRecorderService` 新增 `isActivelyRecording` / `isPausedState` 靜態旗標。
+   服務與 Activity 同屬一個程序，Activity 在 `onResume()` 直接讀取真實狀態並重繪。
+   程序被殺時旗標隨之消失，語意正確。
+2. 心跳（每分鐘）順帶重播一次狀態，即使錯過變更廣播，最多一分鐘內也會自行校正。
+
+### 問題二：列表看得到、檔案總管找不到
+
+**成因**：錄音存在 `getExternalFilesDir("recordings")`，實際路徑是
+`/sdcard/Android/data/<套件名>/files/recordings`。
+從 **Android 11 (API 30) 起，檔案總管無法進入 `/Android/data/`**
+（Google 以 scoped storage 封鎖，連系統內建的 Files 也不行）；
+而且這些檔案不會登記進 MediaStore，所以音樂播放器也掃不到。
+
+App 自己看得到，是因為它對自己的目錄有存取權。**檔案確實存在，
+只是使用者拿不到**——這不是 bug，是 scoped storage 的現實，
+但對錄音 App 來說是實質的功能缺口。
+
+**修正**：
+1. 新增 `ExportManager`，匯出到 **`Music/SurveillanceAudio/`**
+   - API 29+：透過 MediaStore 寫入（scoped storage 下唯一合法途徑），
+     以 `IS_PENDING=1` 建立、寫完才清除，避免其他 App 讀到半成品
+   - API 19~28：直接寫公開目錄後通知 `MediaScanner` 建立索引，
+     否則重開機前檔案總管仍看不到；同樣採「暫存檔 → 驗證長度 → 原子更名」
+2. UI 入口：錄音紀錄列表每筆的「匯出」鈕（原本的「轉文字」是空殼，
+   按了只跳 Toast 沒有任何實作，已改為真正有用的匯出）；
+   長按同步鈕可批次匯出全部
+3. 主頁的儲存資訊改為顯示**真實路徑**並加註說明，不再讓使用者猜檔案在哪
+
+### 順帶修掉：上一輪降 minSdk 時漏掉的樣式
+版面中仍有三處 `style="@style/Widget.Material3.Button"`。
+Material3 樣式需要 Material3 主題（API 21+），但主題已因 minSdk 19
+改為 `Theme.AppCompat`——**執行期 inflate 會直接失敗導致閃退**。
+已改為自訂的 `AppButton`（`Widget.AppCompat.Button.Colored`）。
+
+最終編譯：**19 個原始檔、零錯誤、零警告、85 個 class**；
+資源引用、版面樣式、XML 格式、API 19 版本守衛全部稽核通過。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

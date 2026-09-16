@@ -18,9 +18,10 @@ class RecordHistoryActivity : AppCompatActivity() {
         recyclerView = findViewById(R.id.recyclerView)
         fabSync = findViewById(R.id.fabSync)
         recyclerView.layoutManager = LinearLayoutManager(this)
-        adapter = RecordAdapter(onPlay = { playFile(it) }, onTranscribe = { transcribeFile(it) }, onUpload = { uploadFile(it) })
+        adapter = RecordAdapter(onPlay = { playFile(it) }, onExport = { exportFile(it) }, onUpload = { uploadFile(it) })
         recyclerView.adapter = adapter
         fabSync.setOnClickListener { syncAllPending() }
+        fabSync.setOnLongClickListener { exportAll(); true }
         loadRecordings()
     }
     override fun onResume() { super.onResume(); loadRecordings() }
@@ -48,7 +49,48 @@ class RecordHistoryActivity : AppCompatActivity() {
             Toast.makeText(this, "無法播放: ${e.message}", Toast.LENGTH_SHORT).show()
         }
     }
-    private fun transcribeFile(file: File) { Toast.makeText(this, "已排入 STT: ${file.name}", Toast.LENGTH_SHORT).show() }
+    /**
+     * 匯出到 Music/SurveillanceAudio，讓檔案總管與音樂 App 看得到。
+     * 錄音平時存在 /Android/data/... ，Android 11 起檔案總管無法進入該目錄。
+     */
+    private fun exportFile(file: File) {
+        Toast.makeText(this, "匯出中...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = ExportManager.export(this, file)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val msg = when (r) {
+                    is ExportManager.Result.Success -> "已匯出至 ${r.displayPath}"
+                    is ExportManager.Result.Skipped -> "略過（${r.reason}）"
+                    is ExportManager.Result.Failure -> "匯出失敗：${r.reason}"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    /** 長按同步鈕：批次匯出全部（略過錄製中的檔案）。 */
+    private fun exportAll() {
+        val dir = getExternalFilesDir("recordings") ?: return
+        Toast.makeText(this, "開始批次匯出...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val files = dir.listFiles { _, n -> n.endsWith(".aac") }?.sortedBy { it.lastModified() } ?: emptyList()
+            var ok = 0; var skip = 0; var fail = 0
+            files.forEach {
+                when (ExportManager.export(this, it)) {
+                    is ExportManager.Result.Success -> ok++
+                    is ExportManager.Result.Skipped -> skip++
+                    is ExportManager.Result.Failure -> fail++
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(this,
+                    "匯出完成：成功 $ok、略過 $skip、失敗 $fail\n位置：${ExportManager.exportTargetDescription()}",
+                    Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
     private fun uploadFile(file: File) { AudioUploadWorker.enqueue(this, file); Toast.makeText(this, "已排入上傳: ${file.name}", Toast.LENGTH_SHORT).show() }
     private fun syncAllPending() {
         val dir = getExternalFilesDir("recordings") ?: return

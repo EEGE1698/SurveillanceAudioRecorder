@@ -12,9 +12,9 @@
 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="16dp" android:gravity="center_vertical">
 <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
 <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="儲存空間" android:textSize="12sp" android:textColor="@color/teal_200"/>
-<TextView android:id="@+id/tvStorageInfo" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="0.00 MB (0 個檔案)" android:textSize="14sp" android:textColor="@color/white" android:layout_marginTop="4dp"/>
+<TextView android:id="@+id/tvStorageInfo" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="0.00 MB (0 個檔案)" android:textSize="14sp" android:textColor="@color/white" android:layout_marginTop="4dp" android:maxLines="4" android:lineSpacingExtra="2dp"/>
 </LinearLayout>
-<Button android:id="@+id/btnSync" android:layout_width="wrap_content" android:layout_height="40dp" android:text="同步" android:textSize="12sp" style="@style/Widget.Material3.Button" app:backgroundTint="@color/teal_700"/>
+<Button android:id="@+id/btnSync" android:layout_width="wrap_content" android:layout_height="40dp" android:text="同步" android:textSize="12sp" style="@style/AppButton" app:backgroundTint="@color/teal_700"/>
 </LinearLayout></androidx.cardview.widget.CardView>
 <TextView android:id="@+id/tvSourceLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="音訊來源" android:textSize="12sp" android:textColor="@color/teal_200" android:layout_marginTop="20dp" app:layout_constraintTop_toBottomOf="@id/cardStorage" app:layout_constraintStart_toStartOf="parent"/>
 <com.google.android.material.button.MaterialButtonToggleGroup android:id="@+id/toggleSource" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" app:singleSelection="true" app:selectionRequired="true" app:checkedButton="@id/btnSourceBuiltin" app:layout_constraintTop_toBottomOf="@id/tvSourceLabel">

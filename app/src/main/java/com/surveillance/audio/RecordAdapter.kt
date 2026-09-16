@@ -14,7 +14,7 @@ import java.util.*
 
 class RecordAdapter(
     private val onPlay: (File) -> Unit,
-    private val onTranscribe: (File) -> Unit,
+    private val onExport: (File) -> Unit,
     private val onUpload: (File) -> Unit
 ) : ListAdapter<File, RecordAdapter.VH>(Diff()) {
 
@@ -23,7 +23,7 @@ class RecordAdapter(
         val size: TextView = view.findViewById(R.id.tvFileSize)
         val date: TextView = view.findViewById(R.id.tvFileDate)
         val btnPlay: Button = view.findViewById(R.id.btnPlay)
-        val btnTranscribe: Button = view.findViewById(R.id.btnTranscribe)
+        val btnExport: Button = view.findViewById(R.id.btnTranscribe)
         val btnUpload: Button = view.findViewById(R.id.btnUpload)
     }
 
@@ -38,7 +38,7 @@ class RecordAdapter(
         holder.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault())
             .format(Date(file.lastModified()))
         holder.btnPlay.setOnClickListener { onPlay(file) }
-        holder.btnTranscribe.setOnClickListener { onTranscribe(file) }
+        holder.btnExport.setOnClickListener { onExport(file) }
         holder.btnUpload.setOnClickListener { onUpload(file) }
     }
 

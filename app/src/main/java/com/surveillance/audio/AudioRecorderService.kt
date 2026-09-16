@@ -161,6 +161,7 @@ class AudioRecorderService : Service() {
         // 任何提早 return 的路徑都必須排在這之後。
         if (!enterForeground()) {
             isRecording.set(false)
+            markState(recording = false)
             stopSelf()
             return
         }
@@ -211,6 +212,7 @@ class AudioRecorderService : Service() {
         audioRouteManager.startMonitoring()
 
         persistRecordingState(true)
+        markState(recording = true)
         CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
         startHeartbeat()
         broadcastStatus("recording")
@@ -327,8 +329,14 @@ class AudioRecorderService : Service() {
         }
     }
 
-    private fun pauseRecording() { if (!isRecording.get()) return; chunkedRecorder.pause(); broadcastStatus("paused") }
-    private fun resumeRecording() { if (!isRecording.get()) return; chunkedRecorder.resume(); broadcastStatus("recording") }
+    private fun pauseRecording() {
+        if (!isRecording.get()) return
+        chunkedRecorder.pause(); markState(recording = true, paused = true); broadcastStatus("paused")
+    }
+    private fun resumeRecording() {
+        if (!isRecording.get()) return
+        chunkedRecorder.resume(); markState(recording = true, paused = false); broadcastStatus("recording")
+    }
     private fun triggerBookmark() {
         if (!isRecording.get()) return
         // 非同步：pre-roll 傾倒與編碼在背景執行，避免卡住主執行緒造成 ANR
@@ -356,6 +364,9 @@ class AudioRecorderService : Service() {
                     }
                 }
                 Log.i(TAG, "HEARTBEAT #$c elapsed=${elapsed}ms wakelock=${wakeLock?.isHeld}")
+                // 第二道保險：週期性重播狀態，即使 Activity 錯過了變更廣播，
+                // 最多一分鐘內也會自行校正。
+                broadcastStatus(if (chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED) "paused" else "recording")
                 delay(60000)
             }
         }
@@ -365,6 +376,7 @@ class AudioRecorderService : Service() {
         if (!isRecording.getAndSet(false)) return
         Log.i(TAG, "Service 停止")
         persistRecordingState(false)
+        markState(recording = false)
         heartbeatJob?.cancel()
         audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
@@ -398,6 +410,7 @@ class AudioRecorderService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {
         super.onDestroy()
+        markState(recording = false)
         unregisterCallStateListener()
         if (receiversRegistered) {
             // 一個實例對應一次反註冊，數量嚴格相符
@@ -425,6 +438,32 @@ class AudioRecorderService : Service() {
         const val ACTION_STATUS_CHANGED = "com.surveillance.audio.STATUS_CHANGED"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
         private const val NOTIFICATION_ID = 1001
+
+        /**
+         * 目前是否正在錄音。Service 與 Activity 同屬一個程序，
+         * 以此旗標讓 Activity 在 onResume 時能立即取得真實狀態。
+         *
+         * 為什麼需要：狀態只在「變化時」廣播一次，而 Activity 在背景會
+         * 反註冊接收器，若期間被系統回收，重建後永遠等不到廣播，
+         * 畫面會停在版面預設的「待命」——但服務其實還在錄音，
+         * 造成「通知列顯示錄音中、主頁顯示待命」的矛盾狀態。
+         * 程序被殺時此旗標隨之重置為 false，與服務一同消失，語意正確。
+         */
+        @Volatile
+        @JvmStatic
+        var isActivelyRecording: Boolean = false
+            private set
+
+        /** 目前是否為暫停中（錄音未停止但不寫入）。 */
+        @Volatile
+        @JvmStatic
+        var isPausedState: Boolean = false
+            private set
+
+        internal fun markState(recording: Boolean, paused: Boolean = false) {
+            isActivelyRecording = recording
+            isPausedState = paused
+        }
         /**
          * WakeLock 逾時。心跳每分鐘續約，故不需設得很長；
          * 設短一點可縮小「服務異常死亡但程序仍在」時的耗電窗口。

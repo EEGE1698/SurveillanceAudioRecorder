@@ -180,7 +180,13 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val files = dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
             val total = files.sumOf { it.length() }
-            val text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files.size)
+            // 一併顯示真實路徑：錄音存在 /Android/data/... ，
+            // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
+            val text = String.format(
+                "%.2f MB (%d 個檔案)\n存放於 %s\n（檔案總管看不到此目錄，請用「錄音紀錄」匯出）",
+                total / (1024.0 * 1024.0), files.size,
+                dir?.absolutePath ?: "(無法存取外部儲存)"
+            )
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
         }.start()
     }
@@ -247,13 +253,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onResume() {
-        super.onResume(); updateStorageInfo()
+        super.onResume()
+        updateStorageInfo()
+        // 關鍵：狀態只在變化時廣播一次。若本 Activity 在背景被系統回收，
+        // 重建後永遠等不到那次廣播，畫面會停在版面預設的「待命」，
+        // 而服務其實還在錄音——就是「通知列顯示錄音中、主頁顯示待命」的成因。
+        // 這裡直接讀取服務的即時狀態（同程序靜態旗標）校正畫面。
+        syncStateFromService()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED), RECEIVER_NOT_EXPORTED)
         } else { registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED)) }
     }
 
-    override fun onPause() { super.onPause(); unregisterReceiver(statusReceiver) }
+    /**
+     * 以服務的真實狀態校正畫面，不依賴是否曾收到廣播。
+     * 直接覆寫本地旗標後再重繪，避免按鈕停在錯誤狀態
+     * （例如顯示「開始」但按下去因服務已在錄音而毫無反應）。
+     */
+    private fun syncStateFromService() {
+        isRecording = AudioRecorderService.isActivelyRecording
+        isPaused = isRecording && AudioRecorderService.isPausedState
+        updateUIState()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+    }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
