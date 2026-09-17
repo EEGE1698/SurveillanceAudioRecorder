@@ -23,9 +23,14 @@ class StorageManager(private val context: Context) {
         recordingDir.listFiles { _, n -> n.endsWith(".aac") }?.toList() ?: emptyList()
 
     /** 可安全刪除的檔案：排除正在寫入中的。 */
+    /**
+     * 可安全刪除的檔案。排除兩類：
+     *  1. 正在寫入中的
+     *  2. 發布失敗待重試的——它們是唯一副本，刪掉就真的沒了
+     */
     private fun deletableFiles(): List<File> {
-        val active = settings.activeRecordingPaths
-        return allRecordingFiles().filter { it.absolutePath !in active }
+        val protected = settings.activeRecordingPaths + settings.pendingPublishPaths
+        return allRecordingFiles().filter { it.absolutePath !in protected }
     }
 
     fun totalSizeMb(): Double =

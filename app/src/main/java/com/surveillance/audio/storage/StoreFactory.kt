@@ -31,6 +31,24 @@ object StoreFactory {
     /** 暫存區：錄音一律先寫這裡，分段完成後才發布到目的地。 */
     fun staging(context: Context): AppPrivateStore = AppPrivateStore(context)
 
+    /**
+     * 目前實際使用中的位置是否與設定目標一致。
+     * 退回時必須讓 UI 說清楚，否則使用者會以為錄音存在 SD 卡，
+     * 實際上卻在 Music——這種靜默偏離比直接失敗更糟。
+     */
+    fun effectiveDescription(context: Context): String {
+        val settings = SettingsManager(context)
+        val configured = Location.from(settings.storageLocation)
+        val actual = create(context)
+        val matches = when (configured) {
+            Location.CUSTOM -> actual is CustomFolderStore
+            Location.MUSIC -> actual is MusicFolderStore
+            Location.APP_PRIVATE -> actual is AppPrivateStore
+        }
+        return if (matches) actual.describe()
+        else "${actual.describe()}　⚠ 設定的「${configured.label}」目前不可用，已暫時改存此處"
+    }
+
     fun create(context: Context): RecordingStore {
         val settings = SettingsManager(context)
         return when (Location.from(settings.storageLocation)) {

@@ -48,7 +48,7 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val resolver = context.contentResolver
         val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val relPath = Environment.DIRECTORY_MUSIC + File.separator + SUBDIR
+        val relPath = "${Environment.DIRECTORY_MUSIC}/$SUBDIR/"
         var uri: android.net.Uri? = null
         return try {
             val values = ContentValues().apply {
@@ -57,10 +57,20 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
                 put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
+            val expected = staged.length()
             uri = resolver.insert(collection, values) ?: return false
             resolver.openOutputStream(uri)?.use { out ->
                 staged.inputStream().use { it.copyTo(out, 64 * 1024) }
-            } ?: return false
+            } ?: run { resolver.delete(uri, null, null); return false }
+
+            // 寫入後驗證長度：磁碟滿或複製被截斷時，MediaStore 不會報錯，
+            // 少了這一步會把不完整的檔案當成發布成功，接著暫存檔被刪 → 唯一完整副本消失。
+            val written = queryLength(uri)
+            if (written != expected) {
+                Log.e(TAG, "長度不符（預期 $expected，實得 $written），捨棄：${staged.name}")
+                resolver.delete(uri, null, null)
+                return false
+            }
             resolver.update(uri, ContentValues().apply {
                 put(MediaStore.Audio.Media.IS_PENDING, 0)
             }, null, null)
@@ -71,6 +81,11 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
             false
         }
     }
+
+    private fun queryLength(uri: android.net.Uri): Long = try {
+        context.contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.SIZE), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getLong(0) else -1L } ?: -1L
+    } catch (e: Exception) { Log.w(TAG, "查詢長度失敗", e); -1L }
 
     private fun publishLegacy(staged: File): Boolean = try {
         val dir = legacyDir
@@ -106,9 +121,15 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
             val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val proj = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.DATE_MODIFIED)
+            // 精確比對而非 LIKE %SUBDIR%——後者會誤抓
+            // Music/MySurveillanceAudio、Music/SurveillanceAudio_Test 等其他資料夾，
+            // 導致列表混進不屬於本 App 的檔案。
+            // MediaStore 的 RELATIVE_PATH 以目錄分隔線結尾，兩種寫法都比對以求保險。
+            val relExact = "${Environment.DIRECTORY_MUSIC}/$SUBDIR/"
             context.contentResolver.query(collection, proj,
-                "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?",
-                arrayOf("%$SUBDIR%"), "${MediaStore.Audio.Media.DATE_MODIFIED} DESC")?.use { c ->
+                "${MediaStore.Audio.Media.RELATIVE_PATH} = ? OR ${MediaStore.Audio.Media.RELATIVE_PATH} = ?",
+                arrayOf(relExact, relExact.trimEnd('/')),
+                "${MediaStore.Audio.Media.DATE_MODIFIED} DESC")?.use { c ->
                 while (c.moveToNext()) {
                     val name = c.getString(1) ?: continue
                     if (!name.endsWith(".aac")) continue

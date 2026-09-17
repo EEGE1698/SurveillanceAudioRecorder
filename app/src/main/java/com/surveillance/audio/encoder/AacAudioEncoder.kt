@@ -27,11 +27,22 @@ class AacAudioEncoder(
     private val bitrate: Int,
     private val isMono: Boolean,
     private val outputFile: File,
-    private val onAacFrameReady: ((ByteArray) -> Unit)? = null
+    private val onAacFrameReady: ((ByteArray) -> Unit)? = null,
+    /**
+     * 檔案寫入失敗時回報（SD 卡拔除、磁碟滿、儲存變唯讀、I/O 錯誤）。
+     * 這類錯誤**絕不可靜默吞掉**：吞掉的話編碼器會繼續跑、
+     * AudioRecord 繼續收音、UI 還顯示「錄音中」，
+     * 但音訊其實完全沒有落盤——使用者以為錄到了，實際什麼都沒有。
+     * 對一個以「突然中斷保護」為核心需求的 App，這是最危險的失效模式。
+     */
+    private val onFatalIo: ((String) -> Unit)? = null
 ) {
     private var mediaCodec: MediaCodec? = null
     private var outputStream: BufferedOutputStream? = null
     @Volatile private var isActive = false
+    /** 是否已發生無法復原的寫入失敗 */
+    @Volatile private var ioFailed = false
+    val hasIoFailure: Boolean get() = ioFailed
 
     /** 保護 MediaCodec 不被跨執行緒並發存取 */
     private val codecLock = Any()
@@ -233,7 +244,14 @@ class AacAudioEncoder(
                             outputStream?.write(adtsHeaderBuffer, 0, ADTS_HEADER_SIZE)
                             outputStream?.write(chunkScratch, 0, size)
                         } catch (e: Exception) {
-                            Log.e(TAG, "檔案寫入失敗", e)
+                            Log.e(TAG, "檔案寫入失敗，音訊已無法落盤", e)
+                            if (!ioFailed) {
+                                ioFailed = true
+                                isActive = false          // 立即停止接受新資料
+                                onFatalIo?.invoke(e.message ?: "儲存空間無法寫入")
+                            }
+                            codec.releaseOutputBuffer(outputIndex, false)
+                            return
                         }
                         val cb = onAacFrameReady
                         if (cb != null) {

@@ -3,6 +3,7 @@ package com.surveillance.audio
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -40,6 +41,18 @@ object Compat {
     fun pendingIntentFlags(base: Int = PendingIntent.FLAG_UPDATE_CURRENT): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) base or PendingIntent.FLAG_IMMUTABLE
         else base
+
+    /**
+     * 啟動前台服務。startForegroundService 為 API 26 新增，
+     * API 19~25 直接呼叫會 NoSuchMethodError（編譯期看不出來，執行期才炸）。
+     */
+    fun startServiceCompat(context: Context, intent: Intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
+        }
+    }
 
     /** STOP_FOREGROUND_REMOVE 為 API 24；以下使用布林多載。 */
     @Suppress("DEPRECATION")

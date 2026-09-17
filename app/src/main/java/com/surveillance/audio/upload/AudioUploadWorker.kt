@@ -49,6 +49,14 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         val settings = SettingsManager(applicationContext)
         if (!settings.cloudBackupEnabled) return Result.success()
 
+        // WorkManager 的 UNMETERED 意思是「不計量網路」，不等於 WiFi——
+        // 乙太網路、甚至被系統判定為不計量的行動網路都可能通過。
+        // 若需求就是「只有 WiFi 才傳」，必須在此再確認一次傳輸型態。
+        if (!Compat.isUnmeteredConnected(applicationContext)) {
+            Log.i(TAG, "目前非 WiFi 連線，延後備份")
+            return Result.retry()
+        }
+
         // 正在寫入中的檔案絕不上傳（ADTS 尚未寫完）
         if (file.absolutePath in settings.activeRecordingPaths) {
             Log.i(TAG, "檔案錄製中，稍後再傳：${file.name}")
@@ -81,6 +89,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 val existing = dir.findFile(file.name)
                 if (existing != null && existing.length() == expectedLength) {
                     Log.d(TAG, "已存在且長度相符，跳過：${file.name}")
+                    finishStaging(file)
                     return@withContext Result.success()
                 }
 
@@ -118,6 +127,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 }
 
                 Log.d(TAG, "備份成功: ${file.name} ($written bytes)")
+                finishStaging(file)
                 Result.success()
             } catch (e: SecurityException) {
                 // SAF 授權已被使用者撤銷：重試永遠不會成功，
@@ -177,6 +187,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 return Result.retry()
             }
             Log.d(TAG, "備份成功（公開資料夾）: ${file.name}")
+            finishStaging(file)
             Result.success()
         } catch (e: SecurityException) {
             Log.e(TAG, "缺少外部儲存寫入權限", e); Result.failure()
@@ -185,22 +196,42 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         }
     }
 
+    /**
+     * 備份完成後的暫存檔處置。
+     * 只有在呼叫端明確要求、且該檔不在「正在寫入」與「待發布」清單中時才刪除。
+     */
+    private fun finishStaging(file: File) {
+        if (!inputData.getBoolean(KEY_DELETE_AFTER, false)) return
+        val s = SettingsManager(applicationContext)
+        if (file.absolutePath in s.activeRecordingPaths) return
+        if (file.absolutePath in s.pendingPublishPaths) return
+        if (file.exists() && !file.delete()) Log.w(TAG, "備份後刪除暫存檔失敗: ${file.name}")
+    }
+
     companion object {
         const val KEY_FILE_PATH = "file_path"
+        const val KEY_DELETE_AFTER = "delete_after_backup"
         private const val TAG = "AudioUploadWorker"
         private const val PART_SUFFIX = ".part"
         private const val COPY_BUFFER = 64 * 1024
         /** 重試上限，超過即放棄（避免持續性失敗無限喚醒裝置） */
         private const val MAX_ATTEMPTS = 8
 
-        fun enqueue(context: Context, file: File) {
+        /**
+         * @param deleteAfterBackup 備份成功後是否刪除暫存檔。
+         * 由呼叫端決定：若該檔已發布到最終位置，暫存檔就只剩備份這一個消費者，
+         * 備份完成即可刪；若暫存區本身就是最終位置，則絕不可刪。
+         */
+        fun enqueue(context: Context, file: File, deleteAfterBackup: Boolean = false) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.UNMETERED) // 僅 WiFi
                 .setRequiresBatteryNotLow(true)
                 .build()
             val request = OneTimeWorkRequestBuilder<AudioUploadWorker>()
                 .setConstraints(constraints)
-                .setInputData(workDataOf(KEY_FILE_PATH to file.absolutePath))
+                .setInputData(workDataOf(
+                    KEY_FILE_PATH to file.absolutePath,
+                    KEY_DELETE_AFTER to deleteAfterBackup))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
                 .addTag(TAG_UPLOAD)
                 .build()

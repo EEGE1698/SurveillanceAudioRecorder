@@ -706,6 +706,100 @@ API 19 版本守衛全部稽核通過。
 
 ---
 
+## 第十二輪：修正 v11 的啟動級缺陷與備份管線
+
+這一輪的審查指出兩件我必須先承認的事：**v11 其實跑不起來**，
+而且我先前「編譯零錯誤零警告」的驗證方式對這類問題完全無效——
+它只檢查型別與符號解析，抓不到主題／資源在執行期的相容性。
+
+### 啟動級（v11 根本無法使用）
+
+1. **主畫面 inflate 閃退（所有版本）**
+   `activity_main.xml` 使用 `MaterialButton`、`MaterialButtonToggleGroup`
+   與 `?attr/materialButtonOutlinedStyle`，但第九輪為了 minSdk 19
+   把主題改成 `Theme.AppCompat`。Material 元件在非 Material 主題下會拋
+   `IllegalArgumentException`，**主畫面一開就崩**。
+   第十輪只換掉 `Widget.Material3.Button` 樣式，沒處理元件本身。
+   → 主題改為 **`Theme.MaterialComponents.NoActionBar`**：
+   支援 API 14+（滿足 minSdk 19），同時相容 Material 元件。
+   Material**3** 才是需要 API 21+ 的那一個。
+
+2. **`startForegroundService()` 無守衛（API 19–25）**
+   `MainActivity` 直接呼叫，API 26 才有此方法，舊機按下「開始錄音」
+   立刻 `NoSuchMethodError`。→ 抽出 `Compat.startServiceCompat()`，
+   `BootReceiver` 也統一走它。
+
+### 資料流程（最嚴重的邏輯漏洞）
+
+3. **發布成功後，雲端備份反而拿不到檔案**
+   舊流程是 `publish() → enqueue(暫存檔) → 立刻 delete()`。
+   WorkManager 非同步，Worker 起來時暫存檔早已刪除，
+   `file.exists()` 為 false 直接回 `Result.success()`——
+   **畫面顯示已同步、Worker 回報成功，雲端什麼都沒有**。
+   而預設儲存位置正是音樂資料夾，也就是最常見的路徑。
+   → 暫存檔的刪除權責移交給 `AudioUploadWorker`：
+   備份驗證成功後才刪；未啟用備份時才在發布後立即刪。
+
+4. **「待發布會重試」是空話**
+   發布只在分段收尾時嘗試一次，沒有任何重試機制，
+   失敗檔會一直掛著，最後被保留政策當暫存清掉——
+   在「目的地暫時失效」這個最需要保護的情境反而遺失資料。
+   → 新增 `PendingPublisher`：失敗檔登記在冊，**保留政策不得刪除**，
+   服務啟動時與每分鐘心跳各掃描重試一次，目的地恢復後自動補發布。
+
+5. **磁碟寫入失敗被靜默吞掉**
+   SD 卡拔除／磁碟滿／儲存變唯讀時，`write()` 失敗只寫 Log，
+   編碼器繼續跑、`AudioRecord` 繼續收音、UI 仍顯示「錄音中」，
+   但音訊完全沒有落盤。對一個以「突然中斷保護」為核心的 App，
+   這是最危險的失效模式。
+   → `AacAudioEncoder` 新增 `onFatalIo` 回呼，錄音器收到即終止整個
+   session 並廣播明確錯誤訊息。
+
+### 競態與正確性
+
+6. **start/stop 競態**：Service 以協程排程 `start()`，若使用者在排程與
+   執行之間按停止，`stop()` 因 `isRunning` 仍為 false 直接 return，
+   隨後排隊的 `start()` 才執行→**服務已停、通知已消失，錄音卻在背景開始**。
+   → 新增 `stopRequested` 旗標，start 進入迴圈前重新確認。
+7. **pause 的 active 清單順序**：與第七輪修過的 rotate 同一類問題。
+   → 改為先停 encoder、確定檔案關閉，才更新清單。
+8. **檔名非全域唯一**：`chunkIndex` 每個 session 重置、時間戳只到秒，
+   同一秒內停止再啟動會產生相同檔名，而 `FileOutputStream` 直接截斷舊檔。
+   → 加入每 session 的隨機識別碼。
+9. **分段計時改用 `SystemClock.elapsedRealtime()`**：
+   `currentTimeMillis()` 會因 NTP 校時／使用者改時間／時區變更而跳動。
+
+### 語意與一致性
+
+10. **MediaStore 發布缺長度驗證**（SAF 與 legacy 路徑都有，唯獨預設路徑沒有）
+    → 補上，並把 `RELATIVE_PATH` 從 `LIKE '%SurveillanceAudio%'`
+    改為精確比對（舊寫法會誤抓 `Music/MySurveillanceAudio` 等其他資料夾）。
+11. **退回位置靜默偏離** → 新增 `effectiveDescription()`，
+    設定為自訂資料夾但實際存到 Music 時，UI 明確標示
+    「設定的位置目前不可用，已暫時改存此處」。
+12. **`UNMETERED` 不等於 WiFi** → Worker 內以 `TRANSPORT_WIFI` 二次確認。
+13. **保留政策語意** → 設定頁標題改為「暫存區上限」「暫存區自動刪除天數」，
+    並加上不可點的說明項講清楚作用範圍。
+14. **`BATTERY_LOW` 收不到** → 第七輪把 `InterruptReceiver` 收緊為
+    `exported="false"`，但該廣播來自 system UID，會被擋掉
+    （與第三輪修過的問題同一類）。此 action 是系統受保護廣播，
+    其他 App 無法偽造，已恢復為 `exported="true"`。
+15. **`FATAL_ERROR` 廣播補 `setPackage`**；
+    **`was_recording` 改用 `commit()`**（程序被殺時 `apply()` 可能未落盤）。
+16. **滑掉 App 的語意** → 舊版直接 `stopRecording()`，等於「滑掉 = 結束監控」，
+    與背景長錄的產品目標衝突。改為只切斷當前分段確保落地，**繼續錄音**。
+17. 移除死碼 `ExportManager`（v11 的儲存位置設定已取代它）。
+
+### 驗證方法的修正
+這輪暴露出「編譯零錯誤」不足以證明可用。往後的資源／主題相容性
+必須靠實機或 lint 驗證；我在文件中對 Android 4.4 的可用性聲明也曾過滿——
+用 stub 編譯通過不等於舊機能跑。
+
+最終編譯：**24 個原始檔、零錯誤、零警告、101 個 class**；
+資源、樣式、XML、API 19 守衛全部稽核通過。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。

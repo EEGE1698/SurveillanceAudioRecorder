@@ -13,6 +13,7 @@ import com.surveillance.audio.CircularPcmBuffer
 import com.surveillance.audio.Compat
 import com.surveillance.audio.storage.AppPrivateStore
 import com.surveillance.audio.storage.StoreFactory
+import com.surveillance.audio.storage.PendingPublisher
 import com.surveillance.audio.SettingsManager
 import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.streaming.AudioStreamingServer
@@ -59,9 +60,13 @@ class ChunkedAudioRecorder(private val context: Context) {
 
     private val isRunning = AtomicBoolean(false)
     private val cleanedUp = AtomicBoolean(false)
+    /** 在 start() 真正執行前就收到停止要求時使用 */
+    private val stopRequested = AtomicBoolean(false)
     @Volatile private var isPaused = false
     private var recordJob: Job? = null
     private var chunkIndex = 0
+    /** 每個錄音 session 的短識別碼，避免同秒重啟造成檔名碰撞 */
+    private var sessionTag: String = ""
     private var recordingsDir: File? = null
     private var streamingServer: AudioStreamingServer? = null
     private val shouldRotate = AtomicBoolean(false)
@@ -78,15 +83,35 @@ class ChunkedAudioRecorder(private val context: Context) {
     private fun createNewScope(): CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
+    /**
+     * 啟動錄音。
+     *
+     * 競態說明：Service 是以 `CoroutineScope(IO).launch { start(...) }` 呼叫本方法，
+     * 若使用者在排程與實際執行之間按下停止，舊版會發生——
+     * stop() 看到 isRunning 仍為 false 直接 return，接著排隊中的 start() 才執行，
+     * **結果是服務已停止、通知已消失，錄音卻在背景開始**。
+     * 因此 isRunning 在方法一進來就設為 true（stop() 便攔得到），
+     * 並在真正進入錄音迴圈前再確認一次是否已被要求停止。
+     */
     fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null) {
         if (isRunning.getAndSet(true)) return
+        if (stopRequested.get()) {
+            Log.w(TAG, "啟動前已收到停止要求，取消本次啟動")
+            isRunning.set(false); stopRequested.set(false)
+            return
+        }
         isPaused = false
         cleanedUp.set(false)
+        stopRequested.set(false)
         bookmarkBusy.set(false)
         currentState = State.RECORDING
         recordingsDir = baseDir
         streamingServer = server
         chunkIndex = 0
+        // 檔名只到秒 + chunkIndex 每個 session 重置，
+        // 同一秒內停止再啟動會產生完全相同的檔名，而 FileOutputStream 會直接截斷舊檔。
+        // 加上 session 識別碼確保全域唯一。
+        sessionTag = java.util.UUID.randomUUID().toString().take(6)
         totalSamples = 0L
         retryCount = 0
         backoffMs = 1000L
@@ -102,6 +127,10 @@ class ChunkedAudioRecorder(private val context: Context) {
 
         recordJob = scope.launch {
             try {
+                if (stopRequested.get() || !isRunning.get()) {
+                    Log.w(TAG, "進入錄音迴圈前已被要求停止")
+                    return@launch
+                }
                 initAudioRecord(routeManager?.getCurrentSource())
                 val sampleRate = settings.sampleRate
                 val minBufferSize = requireMinBufferSize()
@@ -110,12 +139,15 @@ class ChunkedAudioRecorder(private val context: Context) {
                 rotateMutex.withLock { rotateEncoderInternal() }
 
                 val segmentMillis = settings.segmentDurationMinutes * 60 * 1000L
-                var segmentStart = System.currentTimeMillis()
+                // 用 elapsedRealtime 而非 currentTimeMillis：
+                // 後者會因 NTP 校時、使用者改時間、時區變更而跳動，
+                // 造成分段提前輪替或遲遲不輪替。
+                var segmentStart = android.os.SystemClock.elapsedRealtime()
 
                 val timerJob = launch {
                     while (isRunning.get() && isActive) {
                         delay(1000)
-                        if (!isPaused && System.currentTimeMillis() - segmentStart >= segmentMillis) {
+                        if (!isPaused && android.os.SystemClock.elapsedRealtime() - segmentStart >= segmentMillis) {
                             shouldRotate.set(true)
                         }
                     }
@@ -183,7 +215,7 @@ class ChunkedAudioRecorder(private val context: Context) {
 
                     if (shouldRotate.compareAndSet(true, false) && !isPaused) {
                         rotateMutex.withLock { rotateEncoderInternal() }
-                        segmentStart = System.currentTimeMillis()
+                        segmentStart = android.os.SystemClock.elapsedRealtime()
                     }
                 }
                 timerJob.cancel()
@@ -279,8 +311,11 @@ class ChunkedAudioRecorder(private val context: Context) {
                 val f = lastFile
                 currentEncoder = null
                 lastFile = null
-                publishActiveFiles()
+                // 順序與 rotate 一致：必須等 encoder 完全停止（檔案已 flush 關閉）
+                // 才把檔案從「錄製中」清單移除，否則 UI／Worker 會在
+                // MediaCodec 仍在寫尾端時就認定該檔可用。
                 try { enc?.stop() } catch (_: Exception) {}
+                publishActiveFiles()
                 f?.let { enqueueIfValid(it) }
             }
         }
@@ -316,7 +351,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val file = File(dir, "BOOKMARK_${timestamp}.aac")
+        val file = File(dir, "BOOKMARK_${timestamp}_${sessionTag}.aac")
         val channels = if (settings.isMono) 1 else 2
         val bytesPerSample = channels * 2
 
@@ -431,13 +466,14 @@ class ChunkedAudioRecorder(private val context: Context) {
         // 產生一個暫停期間完全沒有資料、卻仍被排入上傳的空檔。
         if (!isRunning.get() || isPaused) return
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val newFile = File(dir, "REC_${timestamp}_${chunkIndex}.aac")
+        val newFile = File(dir, "REC_${timestamp}_${sessionTag}_${chunkIndex}.aac")
         val newEncoder = AacAudioEncoder(
             sampleRate = settings.sampleRate,
             bitrate = settings.bitrate,
             isMono = settings.isMono,
             outputFile = newFile,
-            onAacFrameReady = { frame -> try { streamingServer?.broadcast(frame) } catch (_: Exception) {} }
+            onAacFrameReady = { frame -> try { streamingServer?.broadcast(frame) } catch (_: Exception) {} },
+            onFatalIo = { reason -> handleFatalIo(reason) }
         )
         try {
             newEncoder.start()
@@ -462,7 +498,11 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     fun stop() {
-        if (!isRunning.getAndSet(false)) return
+        stopRequested.set(true)
+        if (!isRunning.getAndSet(false)) {
+            // 尚未啟動（start 可能還排在佇列中）：留下旗標讓它自我取消
+            return
+        }
         currentState = State.IDLE
         isPaused = false
         try { audioRecord?.stop() } catch (_: Exception) {}
@@ -516,30 +556,67 @@ class ChunkedAudioRecorder(private val context: Context) {
      * 發布成功後會刪除暫存檔——暫存區只是過渡，不長期保留兩份。
      * 發布失敗則保留暫存檔，由保留政策管理，資料不會因目的地問題而遺失。
      */
+    /**
+     * 分段收尾：發布到使用者選定位置，再交給雲端備份。
+     *
+     * 暫存檔的刪除權責（關鍵修正）：
+     * 舊版是「publish 成功 → enqueue 備份 → 立刻 delete 暫存檔」。
+     * 但 WorkManager 是非同步的，Worker 起來時暫存檔早已被刪，
+     * `file.exists()` 為 false 直接回 Result.success()——
+     * **畫面顯示已同步、Worker 回報成功，雲端卻什麼都沒有**。
+     *
+     * 現在改為：暫存檔一律保留，由 AudioUploadWorker 在備份完成後才刪除。
+     * 若未啟用雲端備份，則在發布成功後立即刪除（沒有後續消費者）。
+     */
     private fun enqueueIfValid(f: File) {
         if (!f.exists() || f.length() <= 0L) return
         try {
+            val backupEnabled = settings.cloudBackupEnabled && settings.backupFolderUri != null
             val store = StoreFactory.create(context)
+
             if (store is AppPrivateStore) {
-                // 目的地就是暫存區本身，不需搬移
-                AudioUploadWorker.enqueue(context, f)
+                // 目的地即暫存區：不搬移，也絕不可刪
+                if (backupEnabled) AudioUploadWorker.enqueue(context, f, deleteAfterBackup = false)
                 return
             }
+
             if (store.publish(f)) {
                 Log.i(TAG, "已發布至 ${store.describe()}: ${f.name}")
-                AudioUploadWorker.enqueue(context, f)   // 備份仍以暫存檔為來源
-                if (!f.delete()) Log.w(TAG, "暫存檔刪除失敗: ${f.name}")
+                if (backupEnabled) {
+                    // 交給 Worker：備份完成後由它刪暫存檔
+                    AudioUploadWorker.enqueue(context, f, deleteAfterBackup = true)
+                } else {
+                    if (!f.delete()) Log.w(TAG, "暫存檔刪除失敗: ${f.name}")
+                }
             } else {
-                Log.w(TAG, "發布失敗，保留暫存檔待下次重試: ${f.name}")
-                AudioUploadWorker.enqueue(context, f)
+                // 發布失敗：暫存檔是唯一副本，標記為待發布並保護它不被保留政策清除
+                Log.w(TAG, "發布失敗，標記待發布: ${f.name}")
+                PendingPublisher.markPending(context, f)
+                if (backupEnabled) AudioUploadWorker.enqueue(context, f, deleteAfterBackup = false)
             }
         } catch (e: Exception) {
             Log.e(TAG, "發布流程異常，保留暫存檔", e)
+            try { PendingPublisher.markPending(context, f) } catch (_: Exception) {}
         }
     }
 
+    /**
+     * 儲存寫入失敗：立即終止整個錄音 session 並明確通知使用者。
+     * 不能只記 log 讓 UI 繼續顯示「錄音中」——那會讓使用者以為有錄到。
+     */
+    private fun handleFatalIo(reason: String) {
+        if (!isRunning.get()) return
+        Log.e(TAG, "儲存寫入失敗，終止錄音: $reason")
+        broadcastError("儲存空間無法寫入（$reason），錄音已停止")
+        isRunning.set(false)
+        try { audioRecord?.stop() } catch (_: Exception) {}
+    }
+
     private fun broadcastError(msg: String) {
-        context.sendBroadcast(Intent("com.surveillance.audio.FATAL_ERROR").apply { putExtra("message", msg) })
+        context.sendBroadcast(Intent("com.surveillance.audio.FATAL_ERROR").apply {
+            setPackage(context.packageName)   // 限定自家套件，與其他狀態廣播一致
+            putExtra("message", msg)
+        })
     }
 
     companion object {

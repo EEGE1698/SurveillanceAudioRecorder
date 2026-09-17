@@ -48,21 +48,26 @@
             app:useSimpleSummaryProvider="true"/>
     </PreferenceCategory>
 
-    <PreferenceCategory android:title="儲存管理">
+    <PreferenceCategory android:title="暫存區管理">
         <ListPreference
             android:key="max_storage_mb"
-            android:title="本地儲存上限"
+            android:title="暫存區上限"
             android:entries="@array/storage_entries"
             android:entryValues="@array/storage_values"
             android:defaultValue="2048"
             app:useSimpleSummaryProvider="true"/>
         <ListPreference
             android:key="auto_delete_days"
-            android:title="自動刪除天數"
+            android:title="暫存區自動刪除天數"
             android:entries="@array/delete_days_entries"
             android:entryValues="@array/delete_days_values"
             android:defaultValue="30"
             app:useSimpleSummaryProvider="true"/>
+        <Preference
+            android:key="retention_scope_note"
+            android:selectable="false"
+            android:title="這兩項的作用範圍"
+            android:summary="僅作用於 App 私有暫存區。你選定位置（音樂／自訂資料夾）的錄音屬於你自行管理，本程式不會自動刪除，需自行留意空間。"/>
     </PreferenceCategory>
 
     <PreferenceCategory android:title="區網即時串流">

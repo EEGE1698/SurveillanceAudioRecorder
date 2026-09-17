@@ -51,7 +51,7 @@ class RecordHistoryActivity : AppCompatActivity() {
             val pending = if (store.describe() == staging.describe()) emptyList()
                           else staging.list().map { it.copy(name = it.name + "（待發布）") }
             val all = (published + pending).sortedByDescending { it.lastModified }
-            val desc = store.describe()
+            val desc = StoreFactory.effectiveDescription(this)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 adapter.submitList(all)

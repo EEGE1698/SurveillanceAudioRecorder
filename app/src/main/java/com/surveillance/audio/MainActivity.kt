@@ -122,7 +122,8 @@ class MainActivity : AppCompatActivity() {
             R.id.btnSourceWired -> AudioRouteManager.AudioSource.WIRED_HEADSET
             else -> AudioRouteManager.AudioSource.BUILTIN_MIC
         }
-        startForegroundService(Intent(this, AudioRecorderService::class.java).apply {
+        // startForegroundService 為 API 26 新增；API 19~25 直接呼叫會 NoSuchMethodError
+        Compat.startServiceCompat(this, Intent(this, AudioRecorderService::class.java).apply {
             action = AudioRecorderService.ACTION_START
             putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
         })
@@ -186,7 +187,8 @@ class MainActivity : AppCompatActivity() {
             // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
             val text = String.format(
                 "%.2f MB (%d 個檔案)\n存放於 %s%s",
-                total / (1024.0 * 1024.0), entries.size, store.describe(),
+                total / (1024.0 * 1024.0), entries.size,
+                com.surveillance.audio.storage.StoreFactory.effectiveDescription(this),
                 if (staged > 0) "\n暫存區尚有 $staged 個待發布" else ""
             )
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }

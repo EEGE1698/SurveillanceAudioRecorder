@@ -67,10 +67,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- BATTERY_LOW 來自 system UID，exported="false" 會讓它收不到。
+             此 action 是系統受保護廣播，其他 App 無法偽造，設為 true 是安全的。 -->
         <receiver
             android:name=".InterruptReceiver"
             android:enabled="true"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BATTERY_LOW"/>
             </intent-filter>

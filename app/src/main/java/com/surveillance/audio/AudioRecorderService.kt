@@ -20,6 +20,7 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.surveillance.audio.recorder.ChunkedAudioRecorder
+import com.surveillance.audio.storage.PendingPublisher
 import com.surveillance.audio.streaming.AudioStreamingServer
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -181,6 +182,10 @@ class AudioRecorderService : Service() {
         // 磁碟 I/O 不可在主執行緒做：遍歷數百個檔案讀 length()/lastModified() 並刪除，
         // 會延遲前台服務啟動（ForegroundServiceDidNotStartInTimeException）或凍結 UI
         CoroutineScope(Dispatchers.IO).launch {
+            // 先補發布上次失敗的檔案，再跑保留政策
+            // （順序很重要：補發布成功後這些檔才會脫離保護、可被清理）
+            try { PendingPublisher.retryAll(this@AudioRecorderService) }
+            catch (e: Exception) { Log.e(TAG, "補發布失敗", e) }
             try { StorageManager(this@AudioRecorderService).runRetentionPolicy() }
             catch (e: Exception) { Log.e(TAG, "保留政策執行失敗", e) }
         }
@@ -289,7 +294,9 @@ class AudioRecorderService : Service() {
 
     private fun persistRecordingState(active: Boolean) {
         getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_WAS_RECORDING, active).apply()
+            // 用 commit 而非 apply：START_STICKY 自癒依賴此旗標，
+            // 程序被強制終止時 apply 的非同步寫入可能還沒落盤。
+            .edit().putBoolean(KEY_WAS_RECORDING, active).commit()
     }
 
     /**
@@ -367,6 +374,10 @@ class AudioRecorderService : Service() {
                 // 第二道保險：週期性重播狀態，即使 Activity 錯過了變更廣播，
                 // 最多一分鐘內也會自行校正。
                 broadcastStatus(if (chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED) "paused" else "recording")
+                // 目的地可能在錄音期間恢復（SD 卡插回、雲端重新登入），
+                // 每分鐘嘗試補發布一次待發布檔案。
+                try { PendingPublisher.retryAll(this@AudioRecorderService) }
+                catch (e: Exception) { Log.w(TAG, "補發布重試失敗", e) }
                 delay(60000)
             }
         }
@@ -421,10 +432,23 @@ class AudioRecorderService : Service() {
         if (isRecording.get()) stopRecording()
     }
 
+    /**
+     * App 從最近工作清單被滑掉。
+     *
+     * 語意選擇：**繼續錄音**，只切斷當前分段確保已錄內容落地。
+     * 舊版是直接 stopRecording()，但那等於讓「滑掉 App」= 結束整段監控，
+     * 與本專案「背景長時間錄音」的產品目標直接衝突，
+     * 也讓前台服務、WakeLock、開機自啟這些設計失去意義。
+     *
+     * 前台服務本來就會在工作被移除後繼續存活，使用者若要停止，
+     * 可從通知列的停止鍵或回到 App 操作。
+     */
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        // App 從最近工作清單滑掉：確保錄音安全落地
-        if (isRecording.get()) { Log.w(TAG, "工作被移除，緊急停止"); stopRecording() }
+        if (isRecording.get()) {
+            Log.i(TAG, "工作被移除，切斷當前分段後繼續背景錄音")
+            chunkedRecorder.forceRotateChunk()
+        }
     }
 
     companion object {

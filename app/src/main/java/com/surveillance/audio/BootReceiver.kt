@@ -31,11 +31,7 @@ class BootReceiver : BroadcastReceiver() {
             val serviceIntent = Intent(context, AudioRecorderService::class.java).apply {
                 action = AudioRecorderService.ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent)
-            } else {
-                context.startService(serviceIntent)
-            }
+            Compat.startServiceCompat(context, serviceIntent)
         } catch (e: Exception) {
             // Android 14+ 常見：背景無法啟動麥克風前台服務
             Log.w(TAG, "開機自動啟動被系統拒絕，改為通知提醒", e)

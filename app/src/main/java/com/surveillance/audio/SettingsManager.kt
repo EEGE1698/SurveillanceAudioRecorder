@@ -60,6 +60,14 @@ class SettingsManager(context: Context) {
         get() = p.getString("custom_folder_uri", null)
         set(v) = p.edit().putString("custom_folder_uri", v).apply()
 
+    /**
+     * 發布失敗、等待重試的暫存檔路徑。
+     * 這些檔案是唯一副本，保留政策不得刪除。
+     */
+    var pendingPublishPaths: Set<String>
+        get() = p.getStringSet("pending_publish_paths", emptySet()) ?: emptySet()
+        set(v) = p.edit().putStringSet("pending_publish_paths", HashSet(v)).apply()
+
     /** SAF 備份資料夾 URI（persistable permission）。null = 尚未設定。 */
     var backupFolderUri: String?
         get() = p.getString("backup_folder_uri", null)
