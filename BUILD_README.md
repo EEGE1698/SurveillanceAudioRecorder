@@ -66,10 +66,11 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | 你的需求 | 在 App 裡的位置 |
 |---|---|
 | 只錄音、無影像 | 預設即是，全程只用麥克風 |
-| 可回播 | 「錄音紀錄列表」→ 每筆的「播放」；或即時串流 `http://手機IP:8080/live.aac` |
+| 可回播 | 「錄音紀錄列表」→ 每筆的「播放」；或即時串流 `http://手機IP:<埠>/live.aac?token=<token>` |
 | 調整壓縮品質 | 進階設定 → **位元率**（16k~256k）、採樣率、單聲道 |
 | 分段斷點大小 | 進階設定 → **分段時長**（1/5/10/15/30/60 分鐘） |
 | 突然中斷保護 | 內建：來電、低電量、App 被滑掉、服務被系統回收，皆會把當前分段安全落地 |
+| 儲存位置 | 進階設定 → **錄音存放位置**（音樂資料夾／自訂資料夾／App 私有）|
 | WiFi 雲端備份 | 進階設定 → 開啟「WiFi 雲端備份」+ 點「**選擇備份資料夾**」 |
 
 ### 雲端備份怎麼運作（免 API 金鑰）
@@ -78,8 +79,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 時，可挑 **Google Drive / OneDrive / Dropbox / 本機任何資料夾**（只要該 App 支援 SAF）。
 之後只要連上 **WiFi**，`WorkManager` 會自動把新錄音複製過去（`UNMETERED` 條件，行動網路不會傳）。
 
-> 備份成功後**不會**自動刪本地檔，避免雲端還沒同步完就遺失。本地空間由
-> 「儲存管理 → 本地儲存上限 / 自動刪除天數」控制，超量時從最舊刪起。
+> 暫存檔在「發布 + 備份」兩階段都完成後才會刪除（見第十三輪的生命週期帳本）。
+> 「暫存區上限 / 暫存區自動刪除天數」只作用於 App 私有暫存區；
+> 你選定位置（音樂／自訂資料夾）的錄音由你自行管理，本程式不會自動刪除。
 
 ---
 
@@ -800,10 +802,80 @@ API 19 版本守衛全部稽核通過。
 
 ---
 
+## 第十三輪：生命週期帳本 + 合併 r5 分支
+
+### 一、檔案狀態改用單一事實來源
+
+審查的共同結論是對的：先前每個檔案的狀態散落在
+`activeRecordingPaths`、`pendingPublishPaths`、WorkManager 佇列三處各自推測，
+三者無法原子地一起更新，於是不斷冒出交叉競態。用再多 Boolean 去補都只是換一個洞。
+
+新增 **`RecordingLedger`**：每個暫存檔只有一筆記錄，三個階段旗標一起原子更新。
+
+```
+RECORDING ──► CLOSED ──► PUBLISHED ──► BACKED_UP ──► 可刪除
+```
+
+- **刪除的唯一判準**：三個 pending 全部清空（由 `StagingJanitor` 統一執行，
+  不再散落在錄音器／PendingPublisher／Worker 三處各自判斷）
+- **保護條件**：任一 pending 為真，保留政策就不得刪
+
+這一次修正同時解決了下列各自獨立冒出來的問題：
+
+| 問題 | 為何被一併解決 |
+|---|---|
+| 等備份的暫存檔被保留政策刪掉（v11 假成功換皮） | `backupPending` 為真即受保護 |
+| 補發布成功後沒有重新排入備份 | 補發布後比照正常流程 enqueue |
+| 舊 session 的 cleanup 清掉新 session 的保護標記 | 只清自己 sessionTag 的記錄 |
+| `pendingPublishPaths` 的 read-modify-write 覆蓋 | 整份帳本在同一把行程鎖內讀改寫 |
+| 「待發布」把等備份的檔也標上去 | UI 只讀 `publishPendingPaths` |
+| Worker 放棄重試後檔案永遠卡在保護名單 | 放棄時一併解除 `backupPending` |
+
+### 二、start/stop 競態改用世代編號
+舊版用 `stopRequested` Boolean，但「檢查旗標」與「清除旗標」之間仍有窗口，
+STOP 在那之間進來會被隨後的 `set(false)` 吃掉。
+改用單調遞增的 `generation`：start() 取號後每一步都比對自己的號是否仍是最新，
+過期就自我取消——不存在可被吃掉的旗標。
+
+### 三、Android 4.4 的自動備份原本是斷的
+`backupEnabled` 一律檢查 `backupFolderUri`，但 4.4 沒有 SAF、永遠不會寫入該值，
+於是自動備份從不排程。改為：API 21+ 看 URI，以下只要開關打開即成立。
+
+### 四、合併 r5 分支
+
+上傳的 `SurveillanceAudioRecorder-src-r5.zip` 分支自**第九輪**（KitKat），
+之後獨立發展。對帳結果：
+
+**r5 缺少第十～十三輪的全部修正**，包含兩個啟動級崩潰
+（`startForegroundService` 無守衛、主畫面主題不相容）
+以及狀態失步、備份管線、生命週期帳本等。
+
+**r5 的儲存方案**（`RecordingStorage.kt`）只有「內部私有／外部私有」兩種，
+兩者在 Android 11+ 都是其他 App 讀不到的——**沒有解決「至少要能存 Music」的需求**。
+故以本線為基底，未採用該檔。
+
+**已移植 r5 的 UI 優點：**
+- **`AudioPlayerDialog`（應用內播放器）** — 比丟外部 `ACTION_VIEW` 好，
+  `.aac` 在許多裝置上沒有 App 接手，外部 intent 常常直接失敗。
+  已改為接受 `Uri` 而非 `File`，才能同時播 App 私有（File）、
+  音樂資料夾（MediaStore）與自訂資料夾（SAF）三種來源
+- **設定頁的 `MaterialToolbar`** — 主題是 NoActionBar，`supportActionBar` 永遠是 null，
+  舊版根本沒有返回鍵可按
+- **`Theme.MaterialComponents.NoActionBar.Bridge`** — 比我第十二輪選的非 Bridge 版本保險：
+  它繼承自 AppCompat 並補上 Material 元件所需屬性，不會整批改寫既有樣式
+- 重新整理選單、長按刪除（刪除時一併清掉帳本記錄，避免孤兒狀態）
+
+`menu_record_item.xml` 的「轉文字」已改為「分享」，對齊第十一輪之後的功能。
+
+最終編譯：**26 個原始檔、零錯誤、零警告、112 個 class**；
+資源、選單、drawable、樣式、XML 全部稽核通過。
+
+---
+
 ## 已知限制與實機測試建議
 
 - **AAC 播放器相容性**：輸出為帶 ADTS 標頭的 `.aac`，多數播放器可讀；少數需用 VLC。
 - **Doze / 廠商電池管理**：已加前台服務＋WakeLock＋請求忽略電池最佳化，但小米/華為/OPPO 等
   仍建議手動把 App 加入「自啟／後台常駐」白名單。
 - **藍牙 SCO**：不同廠牌行為差異大，建議實機測試切換與斷線降級。
-- **即時串流**：`http://手機IP:8080/live.aac` 僅限同一區網；離開 WiFi 無法連。
+- **即時串流**：`http://手機IP:<埠>/live.aac?token=<token>` 僅限同一區網；離開 WiFi 無法連。

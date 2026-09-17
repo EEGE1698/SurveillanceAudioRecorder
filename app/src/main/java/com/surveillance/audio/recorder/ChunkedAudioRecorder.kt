@@ -14,6 +14,8 @@ import com.surveillance.audio.Compat
 import com.surveillance.audio.storage.AppPrivateStore
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.storage.PendingPublisher
+import com.surveillance.audio.storage.RecordingLedger
+import com.surveillance.audio.storage.StagingJanitor
 import com.surveillance.audio.SettingsManager
 import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.streaming.AudioStreamingServer
@@ -60,8 +62,16 @@ class ChunkedAudioRecorder(private val context: Context) {
 
     private val isRunning = AtomicBoolean(false)
     private val cleanedUp = AtomicBoolean(false)
-    /** 在 start() 真正執行前就收到停止要求時使用 */
-    private val stopRequested = AtomicBoolean(false)
+    /**
+     * Session 世代編號。每次 stop() 遞增。
+     *
+     * 為什麼不用 Boolean：舊版用 stopRequested 旗標，
+     * 但「檢查旗標」與「清除旗標」之間仍有窗口——
+     * STOP 在那之間進來會被隨後的 `stopRequested.set(false)` 吃掉。
+     * 改用單調遞增的世代編號：start() 取號後，之後每一步都比對
+     * 自己的號是否仍是最新，過期就自我取消，不存在可被吃掉的旗標。
+     */
+    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var isPaused = false
     private var recordJob: Job? = null
     private var chunkIndex = 0
@@ -95,14 +105,9 @@ class ChunkedAudioRecorder(private val context: Context) {
      */
     fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null) {
         if (isRunning.getAndSet(true)) return
-        if (stopRequested.get()) {
-            Log.w(TAG, "啟動前已收到停止要求，取消本次啟動")
-            isRunning.set(false); stopRequested.set(false)
-            return
-        }
+        val myGen = generation.get()
         isPaused = false
         cleanedUp.set(false)
-        stopRequested.set(false)
         bookmarkBusy.set(false)
         currentState = State.RECORDING
         recordingsDir = baseDir
@@ -127,8 +132,10 @@ class ChunkedAudioRecorder(private val context: Context) {
 
         recordJob = scope.launch {
             try {
-                if (stopRequested.get() || !isRunning.get()) {
-                    Log.w(TAG, "進入錄音迴圈前已被要求停止")
+                // 世代比對：若期間已有 stop() 進來，本次啟動即失效
+                if (myGen != generation.get() || !isRunning.get()) {
+                    Log.w(TAG, "啟動已失效（期間收到停止要求），取消本次錄音")
+                    isRunning.set(false)
                     return@launch
                 }
                 initAudioRecord(routeManager?.getCurrentSource())
@@ -154,7 +161,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 }
 
                 val buffer = ByteArray(minBufferSize * 2)
-                while (isRunning.get() && isActive) {
+                while (isRunning.get() && isActive && myGen == generation.get()) {
                     val read = audioRecord?.read(buffer, 0, buffer.size) ?: -1
                     when (read) {
                         AudioRecord.ERROR_INVALID_OPERATION, AudioRecord.ERROR_BAD_VALUE -> {
@@ -498,11 +505,10 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     fun stop() {
-        stopRequested.set(true)
-        if (!isRunning.getAndSet(false)) {
-            // 尚未啟動（start 可能還排在佇列中）：留下旗標讓它自我取消
-            return
-        }
+        // 先遞增世代：即使 start() 還排在佇列中尚未執行，
+        // 它取到的號也已過期，進迴圈前會自我取消。
+        generation.incrementAndGet()
+        if (!isRunning.getAndSet(false)) return
         currentState = State.IDLE
         isPaused = false
         try { audioRecord?.stop() } catch (_: Exception) {}
@@ -533,7 +539,11 @@ class ChunkedAudioRecorder(private val context: Context) {
 
             safeReleaseAudioRecord()
             streamingServer = null
-            try { settings.activeRecordingPaths = emptySet() } catch (_: Exception) {}
+            // 只清自己這個 session 的錄製中標記。
+            // 舊版是整份清空，若使用者停止後立刻重新開始，
+            // 舊 session 較晚執行的 cleanup 會把新 session 的保護標記一起抹掉，
+            // 導致剛產生的錄音檔被保留政策刪除。
+            try { RecordingLedger.clearSessionRecordingFlags(context, sessionTag) } catch (_: Exception) {}
         } finally {
             scope.cancel()
             Log.d(TAG, "資源釋放完成")
@@ -541,63 +551,68 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     /** 更新「正在寫入中」的檔案清單，供 UI 排除未閉合的檔案 */
+    /**
+     * 把「正在寫入」的檔案登記進帳本。
+     * 帳本是唯一事實來源，UI 的「錄製中」與保留政策的保護名單都讀它。
+     */
     private fun publishActiveFiles() {
         try {
-            val active = mutableSetOf<String>()
-            lastFile?.let { active.add(it.absolutePath) }
-            bookmarkFile?.let { active.add(it.absolutePath) }
-            settings.activeRecordingPaths = active
-        } catch (e: Exception) { Log.w(TAG, "更新活動檔案清單失敗", e) }
+            lastFile?.let { RecordingLedger.markRecording(context, it.absolutePath, sessionTag) }
+            bookmarkFile?.let { RecordingLedger.markRecording(context, it.absolutePath, sessionTag) }
+            // 相容：部分 UI 仍讀 SettingsManager 的舊欄位
+            settings.activeRecordingPaths = RecordingLedger.recordingPaths(context)
+        } catch (e: Exception) { Log.w(TAG, "更新帳本失敗", e) }
     }
 
     /**
-     * 分段收尾：發布到使用者選定的位置，再排入雲端備份。
+     * 分段收尾：登記狀態 → 發布 → 交給備份。
      *
-     * 發布成功後會刪除暫存檔——暫存區只是過渡，不長期保留兩份。
-     * 發布失敗則保留暫存檔，由保留政策管理，資料不會因目的地問題而遺失。
-     */
-    /**
-     * 分段收尾：發布到使用者選定位置，再交給雲端備份。
-     *
-     * 暫存檔的刪除權責（關鍵修正）：
-     * 舊版是「publish 成功 → enqueue 備份 → 立刻 delete 暫存檔」。
-     * 但 WorkManager 是非同步的，Worker 起來時暫存檔早已被刪，
-     * `file.exists()` 為 false 直接回 Result.success()——
-     * **畫面顯示已同步、Worker 回報成功，雲端卻什麼都沒有**。
-     *
-     * 現在改為：暫存檔一律保留，由 AudioUploadWorker 在備份完成後才刪除。
-     * 若未啟用雲端備份，則在發布成功後立即刪除（沒有後續消費者）。
+     * 所有階段都寫進帳本，暫存檔的刪除只由一個判準決定：
+     * 三個 pending（recording / publish / backup）全部清空。
+     * 這樣「等備份的暫存檔」自然受保留政策保護，
+     * 不會再出現「檔案被刪 → Worker 看到不存在 → 回報成功 → 雲端是空的」。
      */
     private fun enqueueIfValid(f: File) {
-        if (!f.exists() || f.length() <= 0L) return
+        if (!f.exists() || f.length() <= 0L) { RecordingLedger.forget(context, f.absolutePath); return }
+        val path = f.absolutePath
         try {
-            val backupEnabled = settings.cloudBackupEnabled && settings.backupFolderUri != null
             val store = StoreFactory.create(context)
+            val needPublish = store !is AppPrivateStore
+            val needBackup = backupEnabled()
 
-            if (store is AppPrivateStore) {
-                // 目的地即暫存區：不搬移，也絕不可刪
-                if (backupEnabled) AudioUploadWorker.enqueue(context, f, deleteAfterBackup = false)
-                return
-            }
+            RecordingLedger.markClosed(context, path, needPublish = needPublish, needBackup = needBackup)
 
-            if (store.publish(f)) {
-                Log.i(TAG, "已發布至 ${store.describe()}: ${f.name}")
-                if (backupEnabled) {
-                    // 交給 Worker：備份完成後由它刪暫存檔
-                    AudioUploadWorker.enqueue(context, f, deleteAfterBackup = true)
+            if (needPublish) {
+                if (store.publish(f)) {
+                    Log.i(TAG, "已發布至 ${store.describe()}: ${f.name}")
+                    RecordingLedger.markPublished(context, path)
                 } else {
-                    if (!f.delete()) Log.w(TAG, "暫存檔刪除失敗: ${f.name}")
+                    // 發布失敗：暫存檔是唯一副本，帳本中 publishPending 維持 true，
+                    // 保留政策不會刪它，PendingPublisher 之後會重試。
+                    Log.w(TAG, "發布失敗，待重試: ${f.name}")
                 }
-            } else {
-                // 發布失敗：暫存檔是唯一副本，標記為待發布並保護它不被保留政策清除
-                Log.w(TAG, "發布失敗，標記待發布: ${f.name}")
-                PendingPublisher.markPending(context, f)
-                if (backupEnabled) AudioUploadWorker.enqueue(context, f, deleteAfterBackup = false)
             }
+
+            if (needBackup) {
+                AudioUploadWorker.enqueue(context, f)
+            }
+            // 三個階段都不需要（目的地即暫存區且未開備份）就直接放行
+            settings.activeRecordingPaths = RecordingLedger.recordingPaths(context)
+            StagingJanitor.sweepOne(context, f)
         } catch (e: Exception) {
-            Log.e(TAG, "發布流程異常，保留暫存檔", e)
-            try { PendingPublisher.markPending(context, f) } catch (_: Exception) {}
+            Log.e(TAG, "收尾流程異常，保留暫存檔", e)
         }
+    }
+
+    /**
+     * 雲端備份是否有效。
+     * API 21+ 需要使用者選過 SAF 備份資料夾；
+     * Android 4.4 沒有 SAF，走固定公開資料夾，只要開關打開就成立——
+     * 舊版一律檢查 backupFolderUri，導致 4.4 的自動備份永遠不會被排程。
+     */
+    private fun backupEnabled(): Boolean {
+        if (!settings.cloudBackupEnabled) return false
+        return if (Compat.hasStorageAccessFramework) settings.backupFolderUri != null else true
     }
 
     /**

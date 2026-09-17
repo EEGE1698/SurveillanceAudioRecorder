@@ -4,11 +4,13 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.surveillance.audio.storage.RecordingEntry
+import com.surveillance.audio.storage.RecordingLedger
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.upload.AudioUploadWorker
 import java.io.File
@@ -29,7 +31,8 @@ class RecordHistoryActivity : AppCompatActivity() {
         adapter = RecordAdapter(
             onPlay = { playEntry(it) },
             onShare = { shareEntry(it) },
-            onUpload = { uploadEntry(it) }
+            onUpload = { uploadEntry(it) },
+            onDelete = { deleteEntry(it) }
         )
         recyclerView.adapter = adapter
         fabSync.setOnClickListener { syncAllPending() }
@@ -37,6 +40,16 @@ class RecordHistoryActivity : AppCompatActivity() {
     }
 
     override fun onResume() { super.onResume(); loadRecordings() }
+
+    override fun onCreateOptionsMenu(menu: android.view.Menu?): Boolean {
+        menuInflater.inflate(R.menu.menu_history, menu)
+        return true
+    }
+
+    override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
+        return if (item.itemId == R.id.action_refresh) { loadRecordings(); true }
+        else super.onOptionsItemSelected(item)
+    }
 
     /**
      * 從使用者選定的儲存位置讀取清單（可能是 MediaStore 或 SAF，
@@ -61,19 +74,42 @@ class RecordHistoryActivity : AppCompatActivity() {
         }.start()
     }
 
+    /**
+     * 應用內播放。不再丟外部 ACTION_VIEW——
+     * .aac 在許多裝置上沒有 App 接手，外部 intent 常常直接失敗。
+     */
     private fun playEntry(entry: RecordingEntry) {
-        if (entry.file?.absolutePath in SettingsManager(this).activeRecordingPaths) {
+        val recording = RecordingLedger.recordingPaths(this)
+        if (entry.file?.absolutePath in recording) {
             Toast.makeText(this, "此檔案錄製中，請先停止或等待分段結束", Toast.LENGTH_SHORT).show()
             return
         }
         try {
-            startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(entry.playbackUri(this@RecordHistoryActivity), "audio/aac")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
+            AudioPlayerDialog(this, entry.playbackUri(this), entry.name).show()
         } catch (e: Exception) {
             Toast.makeText(this, "無法播放: ${e.message}", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** 刪除：同時清掉帳本記錄，避免留下孤兒狀態。 */
+    private fun deleteEntry(entry: RecordingEntry) {
+        AlertDialog.Builder(this)
+            .setTitle("刪除錄音")
+            .setMessage("確定刪除「${entry.name}」？此操作無法復原。")
+            .setPositiveButton("刪除") { _, _ ->
+                Thread {
+                    val store = StoreFactory.create(this)
+                    val ok = store.delete(entry)
+                    entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        Toast.makeText(this, if (ok) "已刪除" else "刪除失敗", Toast.LENGTH_SHORT).show()
+                        loadRecordings()
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     /** 分享到任意 App（Email、雲端、通訊軟體等）。 */

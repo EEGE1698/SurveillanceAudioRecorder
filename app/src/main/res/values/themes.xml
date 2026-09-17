@@ -1,12 +1,14 @@
 <resources>
     <!--
+      採用 Bridge 變體：它繼承自 AppCompat 並補上 Material 元件所需的屬性，
+      既能讓 MaterialButton 等元件正常 inflate，又不會整批改寫既有 AppCompat 樣式。
       必須用 MaterialComponents（非 Material3）：
       版面使用 MaterialButton / MaterialButtonToggleGroup 與 ?attr/materialButtonOutlinedStyle，
       這些元件在 Theme.AppCompat 下會拋 IllegalArgumentException 而在 inflate 階段閃退。
       Material3 主題需要 API 21+，MaterialComponents 則支援 API 14+，
       正好同時滿足 minSdk 19 與 Material 元件的需求。
     -->
-    <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar.Bridge">
         <item name="colorPrimary">@color/purple_500</item>
         <item name="colorPrimaryDark">@color/purple_700</item>
         <item name="colorAccent">@color/teal_200</item>

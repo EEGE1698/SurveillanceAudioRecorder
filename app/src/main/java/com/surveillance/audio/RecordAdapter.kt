@@ -15,7 +15,8 @@ import java.util.*
 class RecordAdapter(
     private val onPlay: (RecordingEntry) -> Unit,
     private val onShare: (RecordingEntry) -> Unit,
-    private val onUpload: (RecordingEntry) -> Unit
+    private val onUpload: (RecordingEntry) -> Unit,
+    private val onDelete: (RecordingEntry) -> Unit
 ) : ListAdapter<RecordingEntry, RecordAdapter.VH>(Diff()) {
 
     class VH(view: View) : RecyclerView.ViewHolder(view) {
@@ -39,6 +40,8 @@ class RecordAdapter(
         holder.btnPlay.setOnClickListener { onPlay(entry) }
         holder.btnShare.setOnClickListener { onShare(entry) }
         holder.btnUpload.setOnClickListener { onUpload(entry) }
+        // 長按刪除：不動既有版面就多一個必要操作
+        holder.itemView.setOnLongClickListener { onDelete(entry); true }
     }
 
     class Diff : DiffUtil.ItemCallback<RecordingEntry>() {

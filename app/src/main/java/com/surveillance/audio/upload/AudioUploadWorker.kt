@@ -7,6 +7,8 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.work.*
 import com.surveillance.audio.Compat
 import com.surveillance.audio.SettingsManager
+import com.surveillance.audio.storage.RecordingLedger
+import com.surveillance.audio.storage.StagingJanitor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -39,7 +41,10 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         // 持續性失敗（例如目標空間長期不足）不該無限重試，
         // 每次重試都會喚醒裝置並重新複製整個檔案。
         if (runAttemptCount >= MAX_ATTEMPTS) {
-            Log.e(TAG, "已重試 $runAttemptCount 次仍失敗，放棄：${inputData.getString(KEY_FILE_PATH)}")
+            val p = inputData.getString(KEY_FILE_PATH)
+            Log.e(TAG, "已重試 $runAttemptCount 次仍失敗，放棄：$p")
+            // 必須解除 backupPending，否則該暫存檔會永遠卡在保護名單、無法清理
+            p?.let { RecordingLedger.markBackedUp(applicationContext, it) }
             return Result.failure()
         }
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()
@@ -160,7 +165,10 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             }
             val expected = file.length()
             val target = File(dir, file.name)
-            if (target.exists() && target.length() == expected) return Result.success()
+            if (target.exists() && target.length() == expected) {
+                finishStaging(file)          // 舊版此路徑漏了收尾，暫存檔會永遠留著
+                return Result.success()
+            }
 
             val part = File(dir, file.name + PART_SUFFIX)
             if (part.exists()) part.delete()
@@ -200,38 +208,33 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
      * 備份完成後的暫存檔處置。
      * 只有在呼叫端明確要求、且該檔不在「正在寫入」與「待發布」清單中時才刪除。
      */
+    /**
+     * 備份完成後的處置：在帳本標記 backup 階段結束，
+     * 再交給唯一的刪除者 StagingJanitor 判斷能否刪除
+     * （它會確認 recording / publish 階段也都結束）。
+     */
     private fun finishStaging(file: File) {
-        if (!inputData.getBoolean(KEY_DELETE_AFTER, false)) return
-        val s = SettingsManager(applicationContext)
-        if (file.absolutePath in s.activeRecordingPaths) return
-        if (file.absolutePath in s.pendingPublishPaths) return
-        if (file.exists() && !file.delete()) Log.w(TAG, "備份後刪除暫存檔失敗: ${file.name}")
+        RecordingLedger.markBackedUp(applicationContext, file.absolutePath)
+        StagingJanitor.sweepOne(applicationContext, file)
     }
 
     companion object {
         const val KEY_FILE_PATH = "file_path"
-        const val KEY_DELETE_AFTER = "delete_after_backup"
         private const val TAG = "AudioUploadWorker"
         private const val PART_SUFFIX = ".part"
         private const val COPY_BUFFER = 64 * 1024
         /** 重試上限，超過即放棄（避免持續性失敗無限喚醒裝置） */
         private const val MAX_ATTEMPTS = 8
 
-        /**
-         * @param deleteAfterBackup 備份成功後是否刪除暫存檔。
-         * 由呼叫端決定：若該檔已發布到最終位置，暫存檔就只剩備份這一個消費者，
-         * 備份完成即可刪；若暫存區本身就是最終位置，則絕不可刪。
-         */
-        fun enqueue(context: Context, file: File, deleteAfterBackup: Boolean = false) {
+        /** 暫存檔的刪除由帳本與 StagingJanitor 統一決定，此處不需要參數。 */
+        fun enqueue(context: Context, file: File) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.UNMETERED) // 僅 WiFi
                 .setRequiresBatteryNotLow(true)
                 .build()
             val request = OneTimeWorkRequestBuilder<AudioUploadWorker>()
                 .setConstraints(constraints)
-                .setInputData(workDataOf(
-                    KEY_FILE_PATH to file.absolutePath,
-                    KEY_DELETE_AFTER to deleteAfterBackup))
+                .setInputData(workDataOf(KEY_FILE_PATH to file.absolutePath))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
                 .addTag(TAG_UPLOAD)
                 .build()

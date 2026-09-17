@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.appbar.MaterialToolbar
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import com.surveillance.audio.Compat
@@ -13,15 +14,13 @@ import com.surveillance.audio.Compat
 class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 主題是 NoActionBar，supportActionBar 永遠為 null，
+        // 因此自備 MaterialToolbar 提供返回鍵（舊版沒有返回鍵可按）。
+        setContentView(R.layout.activity_settings)
+        findViewById<MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
         supportFragmentManager.beginTransaction()
-            .replace(android.R.id.content, SettingsFragment())
+            .replace(R.id.settings_container, SettingsFragment())
             .commit()
-        supportActionBar?.setDisplayHomeAsUpEnabled(true)
-    }
-
-    override fun onSupportNavigateUp(): Boolean {
-        onBackPressedDispatcher.onBackPressed()
-        return true
     }
 
     class SettingsFragment : PreferenceFragmentCompat() {

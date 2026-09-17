@@ -29,8 +29,12 @@ class StorageManager(private val context: Context) {
      *  2. 發布失敗待重試的——它們是唯一副本，刪掉就真的沒了
      */
     private fun deletableFiles(): List<File> {
-        val protected = settings.activeRecordingPaths + settings.pendingPublishPaths
-        return allRecordingFiles().filter { it.absolutePath !in protected }
+        // 唯一判準來自帳本：recording / publishPending / backupPending 任一為真即不得刪。
+        // 這自然涵蓋了「已發布但仍在等雲端備份」的暫存檔——
+        // 舊版沒保護它，等 WiFi 的那幾小時內會被清掉，
+        // Worker 起來看到檔案不存在便回報成功，雲端其實是空的。
+        val protectedPaths = com.surveillance.audio.storage.RecordingLedger.protectedPaths(context)
+        return allRecordingFiles().filter { it.absolutePath !in protectedPaths }
     }
 
     fun totalSizeMb(): Double =

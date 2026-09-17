@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar.Bridge">
         <item name="colorPrimary">@color/purple_500</item>
         <item name="colorPrimaryDark">@color/purple_700</item>
         <item name="colorAccent">@color/teal_200</item>
