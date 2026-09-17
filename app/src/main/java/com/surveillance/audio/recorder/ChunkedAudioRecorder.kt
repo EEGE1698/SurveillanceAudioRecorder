@@ -62,6 +62,12 @@ class ChunkedAudioRecorder(private val context: Context) {
     private var chunkIndex = 0
     private var recordingsDir: File? = null
     private var streamingServer: AudioStreamingServer? = null
+    /**
+     * 路由管理器必須存成欄位：錄音中切換音源時要走 switchRoute()，
+     * 它才會做 AudioManager 層級的 SCO 啟用／關閉並更新 currentSource。
+     * 只呼叫 applyPreferredDevice() 不會啟動 SCO，藍牙等於沒切過去。
+     */
+    @Volatile private var routeManager: AudioRouteManager? = null
     private val shouldRotate = AtomicBoolean(false)
 
     @Volatile private var totalSamples = 0L
@@ -84,6 +90,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         currentState = State.RECORDING
         recordingsDir = baseDir
         streamingServer = server
+        this.routeManager = routeManager
         chunkIndex = 0
         totalSamples = 0L
         retryCount = 0
@@ -400,6 +407,13 @@ class ChunkedAudioRecorder(private val context: Context) {
                 ok = true
                 Log.i(TAG, "Bookmark 已觸發: ${file.name} (pre-roll $encodedSamples samples)")
                 onResult(file)
+            } catch (e: CancellationException) {
+                // 取消是正常停止流程的一部分，不可被當成失敗吞掉：
+                // CancellationException 也是 Exception，若被下面的 catch 接走，
+                // 會破壞結構化併發，並印出誤導的「Bookmark 觸發失敗」。
+                // 仍要收掉本地 encoder（避免檔案串流沒關），然後原樣往外拋。
+                try { encoder?.stop() } catch (_: Exception) {}
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Bookmark 觸發失敗", e)
                 try { encoder?.stop() } catch (_: Exception) {}
@@ -413,10 +427,22 @@ class ChunkedAudioRecorder(private val context: Context) {
         }
     }
 
+    /**
+     * 錄音中切換音源。
+     *
+     * 必須走 AudioRouteManager.switchRoute()，它會：
+     *  1. 更新 currentSource（autoFallback 與 AudioRecord 重建都依賴它）
+     *  2. 啟用／關閉藍牙 SCO（setCommunicationDevice 或 startBluetoothSco）
+     *  3. 再綁定 preferredDevice
+     * 先前只呼叫 applyPreferredDevice() 會導致：切到藍牙時 SCO 從未啟動、
+     * 裝置列舉不到而靜靜地繼續用內建麥克風；切離藍牙時 SCO 也不會被關閉。
+     */
     fun switchAudioRoute(source: AudioRouteManager.AudioSource) {
         scope.launch {
             rotateMutex.withLock {
-                audioRecord?.let { applyPreferredDevice(it, source) }
+                val rm = routeManager
+                if (rm != null) rm.switchRoute(audioRecord, source)
+                else audioRecord?.let { applyPreferredDevice(it, source) }
             }
         }
     }
@@ -491,6 +517,7 @@ class ChunkedAudioRecorder(private val context: Context) {
 
             safeReleaseAudioRecord()
             streamingServer = null
+            routeManager = null
             try { settings.activeRecordingPaths = emptySet() } catch (_: Exception) {}
         } finally {
             scope.cancel()
@@ -513,7 +540,7 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     private fun broadcastError(msg: String) {
-        context.sendBroadcast(Intent("com.surveillance.audio.FATAL_ERROR").apply { putExtra("message", msg) })
+        context.sendBroadcast(Intent("com.surveillance.audio.FATAL_ERROR").apply { setPackage(context.packageName); putExtra("message", msg) })
     }
 
     companion object {

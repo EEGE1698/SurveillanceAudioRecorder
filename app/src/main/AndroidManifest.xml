@@ -24,9 +24,13 @@
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s"/>
 
+    <!-- 內部控制廣播的簽章保護：僅同簽章（本 App）可發送，防止其他 App 偽造 FATAL_ERROR/INTERRUPT 干擾錄音 -->
+    <permission android:name="com.surveillance.audio.permission.INTERNAL_BROADCAST" android:protectionLevel="signature"/>
+    <uses-permission android:name="com.surveillance.audio.permission.INTERNAL_BROADCAST"/>
+
     <application
         android:name=".SurveillanceApp"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

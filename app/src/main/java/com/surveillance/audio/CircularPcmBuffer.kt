@@ -46,7 +46,12 @@ class CircularPcmBuffer(private val capacityBytes: Int) {
         }
     }
 
-    fun clear() = synchronized(lock) { head = 0; size = 0 }
+    /**
+     * 清空緩衝。`written` 必須一併歸零——否則舊的 mark 會讓 copySince()
+     * 以為還有 (written - mark) 個位元組可取，於是從 head 往回讀到已被清掉的
+     * 陳舊／全零資料。歸零後舊 mark 會使 diff 為負而安全地回傳 0。
+     */
+    fun clear() = synchronized(lock) { head = 0; size = 0; written = 0L }
 
     fun currentSize(): Int = synchronized(lock) { size }
 

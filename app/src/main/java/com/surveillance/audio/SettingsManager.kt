@@ -56,6 +56,11 @@ class SettingsManager(context: Context) {
         get() = p.getString("max_storage_mb", "2048")?.toIntOrNull() ?: 2048
         set(v) = p.edit().putString("max_storage_mb", v.toString()).apply()
 
+    /** 錄音儲存位置：true=內部私有(filesDir，最私密)；false=App 私有外部(可瀏覽、空間大)。預設內部。 */
+    var storageInternal: Boolean
+        get() = p.getBoolean("storage_internal", true)
+        set(v) = p.edit().putBoolean("storage_internal", v).apply()
+
     /**
      * 目前正在寫入的錄音檔絕對路徑集合（常規分段 + Bookmark）。
      * 由 ChunkedAudioRecorder 維護，供 UI 的「手動同步」排除未閉合的檔案。

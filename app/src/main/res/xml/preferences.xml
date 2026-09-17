@@ -49,6 +49,11 @@
             android:entryValues="@array/delete_days_values"
             android:defaultValue="30"
             app:useSimpleSummaryProvider="true"/>
+        <SwitchPreferenceCompat
+            android:key="storage_internal"
+            android:title="錄音存於內部私有空間"
+            android:summary="開啟＝最私密，其他 App 一律讀不到（容量受限、無法用檔案管理員瀏覽）；關閉＝存 App 私有外部（可瀏覽、空間大）"
+            android:defaultValue="true"/>
     </PreferenceCategory>
 
     <PreferenceCategory android:title="區網即時串流">

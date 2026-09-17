@@ -14,13 +14,12 @@ import java.io.File
 class StorageManager(private val context: Context) {
     private val settings = SettingsManager(context)
 
+    /** 目前設定的寫入目錄（內部或外部私有）。 */
     val recordingDir: File
-        get() = (context.getExternalFilesDir("recordings") ?: File(context.filesDir, "recordings"))
-            .apply { if (!exists()) mkdirs() }
+        get() = RecordingStorage.currentDir(context)
 
-    /** 全部錄音檔（含正在寫入者），僅供統計用。 */
-    private fun allRecordingFiles(): List<File> =
-        recordingDir.listFiles { _, n -> n.endsWith(".aac") }?.toList() ?: emptyList()
+    /** 全部錄音檔（含正在寫入者），內部+外部都算，僅供統計/保留政策用。 */
+    private fun allRecordingFiles(): List<File> = RecordingStorage.listAll(context)
 
     /** 可安全刪除的檔案：排除正在寫入中的。 */
     private fun deletableFiles(): List<File> {

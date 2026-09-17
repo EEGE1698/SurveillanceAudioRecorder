@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -70,6 +73,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 耳機/藍牙 SCO 狀態改變時，即時更新音源按鈕的可用狀態。 */
+    private val audioDeviceReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { updateSourceAvailability() }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -109,6 +117,39 @@ class MainActivity : AppCompatActivity() {
             })
         }
         updateUIState()
+        updateSourceAvailability()
+    }
+
+    /**
+     * 只有實際偵測到藍牙/有線輸入裝置時才允許選取對應音源；未連接則停用該按鈕，
+     * 避免選了不存在的來源導致錄音靜音。API 19/20 無法列舉輸入裝置，保持可選。
+     */
+    private fun updateSourceAvailability() {
+        var btAvailable = false
+        var wiredAvailable = false
+        if (Compat.hasAudioDeviceApi) {
+            try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                for (d in am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                    when (d.type) {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> btAvailable = true
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET -> wiredAvailable = true
+                    }
+                }
+            } catch (_: Exception) { btAvailable = true; wiredAvailable = true }
+        } else {
+            btAvailable = true; wiredAvailable = true
+        }
+        setSourceEnabled(R.id.btnSourceBluetooth, btAvailable)
+        setSourceEnabled(R.id.btnSourceWired, wiredAvailable)
+    }
+
+    private fun setSourceEnabled(id: Int, enabled: Boolean) {
+        findViewById<MaterialButton>(id).isEnabled = enabled
+        // 目前選中的來源若變為不可用，退回本機（會觸發 listener，錄音中則自動切回）。
+        if (!enabled && toggleSource.checkedButtonId == id) {
+            toggleSource.check(R.id.btnSourceBuiltin)
+        }
     }
 
     private fun startRecording() {
@@ -138,17 +179,44 @@ class MainActivity : AppCompatActivity() {
     private fun triggerBookmark() { startService(Intent(this, AudioRecorderService::class.java).apply { action = AudioRecorderService.ACTION_BOOKMARK }) }
 
     private fun syncAll() {
-        val dir = getExternalFilesDir("recordings") ?: return
-        val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
-        // 排除錄音器正在寫入的檔案：其 ADTS 尚未寫完，上傳會在雲端留下損毀備份
-        val active = settingsManager.activeRecordingPaths
-        val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
-        ready.forEach { AudioUploadWorker.enqueue(this, it) }
-        val skipped = all.size - ready.size
-        val msg = if (skipped > 0) "已同步 ${ready.size} 個檔案（略過 $skipped 個錄製中）"
-                  else "已同步 ${ready.size} 個檔案"
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-        updateStorageInfo()
+        if (!backupConfigured()) { promptConfigureBackup(); return }
+        // 掃兩個目錄並逐檔讀 length() 屬磁碟 I/O，檔案多時在主執行緒會卡頓，移到背景。
+        Thread {
+            val all = RecordingStorage.listAll(this@MainActivity)
+            // 排除錄音器正在寫入的檔案：其 ADTS 尚未寫完，上傳會在雲端留下損毀備份
+            val active = settingsManager.activeRecordingPaths
+            val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
+            ready.forEach { AudioUploadWorker.enqueue(this@MainActivity, it) }
+            val skipped = all.size - ready.size
+            val msg = when {
+                ready.isEmpty() -> "沒有可同步的檔案"
+                skipped > 0 -> "已排入同步 ${ready.size} 個（略過 $skipped 個錄製中，連上 WiFi 後上傳）"
+                else -> "已排入同步 ${ready.size} 個（連上 WiFi 後上傳）"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                updateStorageInfo()
+            }
+        }.start()
+    }
+
+    /** 是否已設定備份目的地：API19/20 用固定公開資料夾一律視為已設定；SAF 需已選資料夾。 */
+    private fun backupConfigured(): Boolean {
+        if (!settingsManager.cloudBackupEnabled) return false
+        if (!Compat.hasStorageAccessFramework) return true
+        return settingsManager.backupFolderUri != null
+    }
+
+    private fun promptConfigureBackup() {
+        val msg = if (!settingsManager.cloudBackupEnabled) "雲端備份已關閉，請先到設定開啟並選擇備份資料夾。"
+                  else "尚未設定備份資料夾，請先到設定選擇要備份到哪裡。"
+        AlertDialog.Builder(this)
+            .setTitle("無法同步")
+            .setMessage(msg)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("前往設定") { _, _ -> startActivity(Intent(this, SettingsActivity::class.java)) }
+            .show()
     }
 
     private fun updateUIState() {
@@ -176,9 +244,8 @@ class MainActivity : AppCompatActivity() {
      * 完成後再回主執行緒更新 UI。
      */
     private fun updateStorageInfo() {
-        val dir = getExternalFilesDir("recordings")
         Thread {
-            val files = dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
+            val files = RecordingStorage.listAll(this@MainActivity)
             val total = files.sumOf { it.length() }
             val text = String.format("%.2f MB (%d 個檔案)", total / (1024.0 * 1024.0), files.size)
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
@@ -247,13 +314,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onResume() {
-        super.onResume(); updateStorageInfo()
+        super.onResume(); updateStorageInfo(); updateSourceAvailability()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED), RECEIVER_NOT_EXPORTED)
-        } else { registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED)) }
+        } else { registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED), AudioRecorderService.PERM_INTERNAL, null) }
+        // 音源插拔為系統廣播，API 33+ 須以 EXPORTED 註冊才能收到。
+        val audioFilter = IntentFilter().apply {
+            addAction(AudioManager.ACTION_HEADSET_PLUG)
+            addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(audioDeviceReceiver, audioFilter, RECEIVER_EXPORTED)
+        } else { registerReceiver(audioDeviceReceiver, audioFilter) }
     }
 
-    override fun onPause() { super.onPause(); unregisterReceiver(statusReceiver) }
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(audioDeviceReceiver) } catch (_: Exception) {}
+    }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)

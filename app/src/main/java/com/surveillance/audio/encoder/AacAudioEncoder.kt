@@ -58,7 +58,6 @@ class AacAudioEncoder(
     // 重用陣列，降低每幀 GC 壓力
     private val adtsHeaderBuffer = ByteArray(ADTS_HEADER_SIZE)
     private var chunkScratch = ByteArray(INITIAL_SCRATCH_SIZE)
-    private var frameScratch = ByteArray(INITIAL_SCRATCH_SIZE + ADTS_HEADER_SIZE)
 
     fun start() {
         synchronized(codecLock) {

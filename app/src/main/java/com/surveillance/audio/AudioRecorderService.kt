@@ -2,6 +2,7 @@
 
 package com.surveillance.audio
 
+import java.io.File
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
@@ -89,7 +90,11 @@ class AudioRecorderService : Service() {
         super.onCreate()
         chunkedRecorder = ChunkedAudioRecorder(this)
         audioRouteManager = AudioRouteManager(this)
-        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
+        // setReferenceCounted(false)：心跳會週期性重新 acquire() 以續期，
+        // 非計數模式下重複 acquire 只是重設逾時，不會累積計數而導致 release() 放不掉。
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
+            .apply { setReferenceCounted(false) }
         // 系統廣播（耳機拔插／SCO）來自 system UID，若以 RECEIVER_NOT_EXPORTED
         // 註冊會被直接擋掉。這裡用「兩個獨立的 receiver 實例」分別註冊，
         // 使註冊與反註冊嚴格一對一，不依賴框架對同一實例重複註冊的內部行為。
@@ -106,7 +111,7 @@ class AudioRecorderService : Service() {
             registerReceiver(appReceiver, appFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(systemReceiver, systemFilter)
-            registerReceiver(appReceiver, appFilter)
+            registerReceiver(appReceiver, appFilter, PERM_INTERNAL, null)
         }
         receiversRegistered = true
         registerCallStateListener()
@@ -165,16 +170,8 @@ class AudioRecorderService : Service() {
             return
         }
 
-        val dir = getExternalFilesDir("recordings")
-        if (dir == null) {
-            Log.e(TAG, "無法取得錄音目錄")
-            broadcastStatus("fatal", "無法取得儲存目錄，請檢查儲存空間")
-            isRecording.set(false)
-            Compat.stopForegroundCompat(this)
-            stopSelf()
-            return
-        }
-        dir.mkdirs()
+        // currentDir() 已保證目錄存在（選外部但外部不可用時會退回內部私有），不會回傳 null
+        val dir: File = RecordingStorage.currentDir(this)
 
         wakeLock?.let { if (!it.isHeld) it.acquire(WAKELOCK_TIMEOUT_MS) }
         // 磁碟 I/O 不可在主執行緒做：遍歷數百個檔案讀 length()/lastModified() 並刪除，
@@ -323,8 +320,28 @@ class AudioRecorderService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "startForeground 失敗（可能缺少麥克風前台服務權限）", e)
             broadcastStatus("fatal", "無法啟動前台服務：${e.message}")
+            // Android 14 對麥克風型 FGS 的 while-in-use 限制是在這裡才拋例外，
+            // 不會傳回 BootReceiver 的 try/catch。若只發廣播，開機自動啟動失敗時
+            // App 沒開著就沒有任何人收得到，等同靜默失敗——故一律補一則通知。
+            notifyStartFailed()
             false
         }
+    }
+
+    /** 前台服務啟動被系統拒絕（常見於開機／背景啟動麥克風 FGS）時提醒使用者。 */
+    private fun notifyStartFailed() {
+        try {
+            val pi = PendingIntent.getActivity(
+                this, 3, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags()
+            )
+            val n = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
+                .setContentTitle("錄音未能啟動")
+                .setContentText("系統限制背景啟動麥克風，請點此手動開始錄音")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pi).setAutoCancel(true).build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                .notify(START_FAILED_NOTIFICATION_ID, n)
+        } catch (e: Exception) { Log.e(TAG, "啟動失敗通知發送失敗", e) }
     }
 
     private fun pauseRecording() { if (!isRecording.get()) return; chunkedRecorder.pause(); broadcastStatus("paused") }
@@ -345,15 +362,13 @@ class AudioRecorderService : Service() {
                 val c = heartbeatCounter.incrementAndGet()
                 val elapsed = System.currentTimeMillis() - lastHeartbeatTime
                 lastHeartbeatTime = System.currentTimeMillis()
-                // WakeLock 以逾時方式取得（10 小時），到期會自動釋放。
-                // 超過 10 小時的連續監控若不續期，CPU 會進入休眠使錄音停擺。
+                // 主動續期，不可等到 isHeld 變 false 才補救：
+                // WakeLock 一過期 CPU 就可能休眠，而負責補救的 delay() 本身在休眠時
+                // 不會準時醒來，空窗會遠大於心跳間隔，錄音執行緒被凍住即造成丟幀。
+                // 非計數模式下重複 acquire() 等同重設逾時。
                 wakeLock?.let {
-                    if (!it.isHeld) {
-                        try {
-                            it.acquire(WAKELOCK_TIMEOUT_MS)
-                            Log.i(TAG, "WakeLock 已逾時，重新取得")
-                        } catch (e: Exception) { Log.e(TAG, "WakeLock 續期失敗", e) }
-                    }
+                    try { it.acquire(WAKELOCK_TIMEOUT_MS) }
+                    catch (e: Exception) { Log.e(TAG, "WakeLock 續期失敗", e) }
                 }
                 Log.i(TAG, "HEARTBEAT #$c elapsed=${elapsed}ms wakelock=${wakeLock?.isHeld}")
                 delay(60000)
@@ -362,7 +377,13 @@ class AudioRecorderService : Service() {
     }
 
     private fun stopRecording() {
-        if (!isRecording.getAndSet(false)) return
+        if (!isRecording.getAndSet(false)) {
+            // 未在錄音時收到停止指令（例如服務空閒時被送了 ACTION_STOP）：
+            // 若只 return，服務會一直空掛在背景，這裡直接收掉。
+            Compat.stopForegroundCompat(this)
+            stopSelf()
+            return
+        }
         Log.i(TAG, "Service 停止")
         persistRecordingState(false)
         heartbeatJob?.cancel()
@@ -388,7 +409,6 @@ class AudioRecorderService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags())
         val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, Compat.pendingIntentFlags())
         return NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentTitle("監聽錄音進行中").setContentText("背景錄音與即時串流運作中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
@@ -424,6 +444,8 @@ class AudioRecorderService : Service() {
         const val ACTION_SWITCH_ROUTE = "com.surveillance.audio.SWITCH_ROUTE"
         const val ACTION_STATUS_CHANGED = "com.surveillance.audio.STATUS_CHANGED"
         const val EXTRA_AUDIO_SOURCE = "audio_source"
+        /** 內部控制廣播的簽章保護權限，防止其他 App 偽造控制廣播（release 版以自簽金鑰最有效） */
+        const val PERM_INTERNAL = "com.surveillance.audio.permission.INTERNAL_BROADCAST"
         private const val NOTIFICATION_ID = 1001
         /**
          * WakeLock 逾時。心跳每分鐘續約，故不需設得很長；
@@ -433,6 +455,7 @@ class AudioRecorderService : Service() {
         private const val STATE_PREFS = "recorder_state"
         private const val KEY_WAS_RECORDING = "was_recording"
         private const val RECOVERY_NOTIFICATION_ID = 3002
+        private const val START_FAILED_NOTIFICATION_ID = 3003
         private const val TAG = "AudioRecorderService"
     }
 }

@@ -1,6 +1,6 @@
 <resources>
-    <!-- Material3 主題需要 API 21+，minSdk 19 必須使用 AppCompat 系列 -->
-    <style name="Theme.SurveillanceAudio" parent="Theme.AppCompat.NoActionBar">
+    <!-- minSdk 19: MaterialComponents Bridge 主題，相容 AppCompat 又能承載 Material 元件 -->
+    <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar.Bridge">
         <item name="colorPrimary">@color/purple_500</item>
         <item name="colorPrimaryDark">@color/purple_700</item>
         <item name="colorAccent">@color/teal_200</item>
