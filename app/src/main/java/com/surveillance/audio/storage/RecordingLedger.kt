@@ -2,30 +2,32 @@ package com.surveillance.audio.storage
 
 import android.content.Context
 import android.util.Log
+import com.surveillance.audio.SettingsManager
 import org.json.JSONObject
+import java.io.File
 
 /**
  * 錄音檔生命週期帳本 —— 單一事實來源。
  *
- * 背景：先前每個檔案的狀態散落在三處各自推測——
- * `activeRecordingPaths`、`pendingPublishPaths`、以及 WorkManager 佇列。
- * 三者無法原子地一起更新，於是不斷冒出交叉競態：
- * 「已發布卻沒排備份」「等備份的檔被保留政策刪掉」
- * 「舊 session 的 cleanup 清掉新 session 的保護標記」。
- * 用再多 Boolean 去補都只是換一個洞。
+ * 每個暫存檔一筆記錄：
+ *   recording       編碼器仍在寫入
+ *   publishPending  尚未發布到目的地
+ *   backupPending   尚未完成雲端備份
+ *   published       目的地「已確認」有一份完整副本
  *
- * 現在每個暫存檔只有一筆記錄，三個階段旗標一起原子更新：
+ * 兩個判準刻意分開（第十四輪修正的核心）：
  *
- *   RECORDING ──► CLOSED ──► PUBLISHED ──► BACKED_UP ──► 可刪除
- *                    │            │
- *                    └ publishPending 為 true 時代表發布失敗待重試
+ *   inFlight          = recording || publishPending || backupPending
+ *     → 保留政策不得刪（流程還沒走完）
  *
- * 刪除條件（唯一判準）：三個 pending 都清空。
- * 保護條件：任一 pending 為真，保留政策就不得刪。
+ *   janitorDeletable  = !inFlight && published
+ *     → 清潔工可以刪暫存檔（別處已有副本）
  *
- * 實作：整份帳本存成單一 JSON，所有讀改寫都在同一把行程鎖內完成，
- * 避免 SharedPreferences StringSet 的 read-modify-write 覆蓋問題。
- * Service 與 Activity 同屬一個行程，行程鎖即足夠。
+ * 第十三輪的錯誤：把「三個階段都結束」當成「可以刪」。
+ * 但目的地是 App 私有目錄時，暫存檔就是錄音本身，根本沒有別處的副本——
+ * 於是分段一結束錄音就被刪掉。音樂資料夾不可用時工廠也會退回 App 私有目錄，
+ * 原本設計成最後保底的路徑反而會清空錄音。
+ * 現在必須有 published（目的地確認有副本）才可刪；未登記的檔案一律不刪。
  */
 object RecordingLedger {
 
@@ -35,19 +37,16 @@ object RecordingLedger {
 
     private val lock = Any()
 
-    /** 一個暫存檔的完整狀態。 */
     data class Entry(
         val path: String,
         val sessionTag: String,
-        /** 編碼器仍在寫入 */
         val recording: Boolean,
-        /** 尚未成功發布到目的地 */
         val publishPending: Boolean,
-        /** 尚未完成雲端備份 */
-        val backupPending: Boolean
+        val backupPending: Boolean,
+        val published: Boolean
     ) {
-        /** 三個階段都結束，暫存檔可以刪了。 */
-        val deletable: Boolean get() = !recording && !publishPending && !backupPending
+        val inFlight: Boolean get() = recording || publishPending || backupPending
+        val janitorDeletable: Boolean get() = !inFlight && published
     }
 
     // ── 讀寫（皆須在 lock 內） ──
@@ -58,14 +57,17 @@ object RecordingLedger {
         return try {
             val obj = JSONObject(raw)
             val out = mutableMapOf<String, Entry>()
-            obj.keys().forEach { path ->
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val path = keys.next()
                 val o = obj.getJSONObject(path)
                 out[path] = Entry(
                     path = path,
                     sessionTag = o.optString("s", ""),
                     recording = o.optBoolean("r", false),
                     publishPending = o.optBoolean("p", false),
-                    backupPending = o.optBoolean("b", false)
+                    backupPending = o.optBoolean("b", false),
+                    published = o.optBoolean("u", false)
                 )
             }
             out
@@ -74,20 +76,20 @@ object RecordingLedger {
         }
     }
 
-    private fun save(context: Context, map: Map<String, Entry>, durable: Boolean = false) {
+    private fun save(context: Context, map: Map<String, Entry>, durable: Boolean) {
         val obj = JSONObject()
         map.values.forEach { e ->
             obj.put(e.path, JSONObject().apply {
                 put("s", e.sessionTag); put("r", e.recording)
-                put("p", e.publishPending); put("b", e.backupPending)
+                put("p", e.publishPending); put("b", e.backupPending); put("u", e.published)
             })
         }
-        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, obj.toString())
-        // 關鍵狀態用 commit：程序被強制終止時 apply 的非同步寫入可能還沒落盤
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY, obj.toString())
         if (durable) editor.commit() else editor.apply()
     }
 
-    private fun mutate(context: Context, durable: Boolean = false, block: (MutableMap<String, Entry>) -> Unit) {
+    private fun mutate(context: Context, durable: Boolean, block: (MutableMap<String, Entry>) -> Unit) {
         synchronized(lock) {
             val map = load(context)
             block(map)
@@ -97,25 +99,33 @@ object RecordingLedger {
 
     // ── 狀態轉移 ──
 
-    /** 開始寫入一個新分段。 */
-    fun markRecording(context: Context, path: String, sessionTag: String) = mutate(context, durable = true) {
-        it[path] = Entry(path, sessionTag, recording = true, publishPending = false, backupPending = false)
+    /**
+     * 開始寫入新分段。在錄音執行緒上呼叫，故用 apply（非同步落盤）：
+     * 行程內讀取立即可見；若行程被殺，啟動時的調解本來就會清掉 recording 旗標，
+     * 所以這一筆不需要同步寫盤，避免在錄音執行緒上做阻塞式磁碟 I/O。
+     */
+    fun markRecording(context: Context, path: String, sessionTag: String) = mutate(context, durable = false) {
+        it[path] = Entry(path, sessionTag, recording = true, publishPending = false,
+            backupPending = false, published = false)
+    }
+
+    /** 編碼器已關檔。須在發布佇列（非錄音執行緒）上呼叫。 */
+    fun markClosed(context: Context, path: String, needPublish: Boolean, needBackup: Boolean) =
+        mutate(context, durable = true) { map ->
+            val cur = map[path] ?: Entry(path, "", false, false, false, false)
+            map[path] = cur.copy(recording = false, publishPending = needPublish, backupPending = needBackup)
+        }
+
+    /** 目的地已確認有完整副本。只有這個轉移會讓暫存檔變成可刪。 */
+    fun markPublished(context: Context, path: String) = mutate(context, durable = true) { map ->
+        map[path]?.let { map[path] = it.copy(publishPending = false, published = true) }
     }
 
     /**
-     * 編碼器已停止、檔案已關閉。
-     * @param needPublish 是否還要發布到目的地（目的地即暫存區時為 false）
-     * @param needBackup  是否還要雲端備份
+     * 不需要發布（使用者把存放位置設為 App 私有目錄：暫存檔即錄音本身）。
+     * 刻意「不」設 published——別處沒有副本，暫存檔永遠不可被清潔工刪除。
      */
-    fun markClosed(context: Context, path: String, needPublish: Boolean, needBackup: Boolean) =
-        mutate(context, durable = true) { map ->
-            val cur = map[path]
-            map[path] = (cur ?: Entry(path, "", false, false, false)).copy(
-                recording = false, publishPending = needPublish, backupPending = needBackup
-            )
-        }
-
-    fun markPublished(context: Context, path: String) = mutate(context, durable = true) { map ->
+    fun markPublishNotNeeded(context: Context, path: String) = mutate(context, durable = true) { map ->
         map[path]?.let { map[path] = it.copy(publishPending = false) }
     }
 
@@ -123,50 +133,64 @@ object RecordingLedger {
         map[path]?.let { map[path] = it.copy(backupPending = false) }
     }
 
-    fun forget(context: Context, path: String) = mutate(context) { it.remove(path) }
+    fun forget(context: Context, path: String) = mutate(context, durable = false) { it.remove(path) }
 
     // ── 查詢 ──
 
-    /** 保留政策不得刪除的檔案：任一階段未完成者。 */
+    /** 保留政策不得刪除者：流程尚未走完的檔案。 */
     fun protectedPaths(context: Context): Set<String> = synchronized(lock) {
-        load(context).values.filter { !it.deletable }.map { it.path }.toSet()
+        load(context).values.filter { it.inFlight }.map { it.path }.toSet()
     }
 
-    /** 正在寫入中的檔案（UI 顯示「錄製中」、禁止播放／上傳）。 */
     fun recordingPaths(context: Context): Set<String> = synchronized(lock) {
         load(context).values.filter { it.recording }.map { it.path }.toSet()
     }
 
-    /** 發布失敗待重試的檔案（UI 才該標「待發布」）。 */
     fun publishPendingPaths(context: Context): List<String> = synchronized(lock) {
         load(context).values.filter { !it.recording && it.publishPending }.map { it.path }
     }
 
-    fun isDeletable(context: Context, path: String): Boolean = synchronized(lock) {
-        load(context)[path]?.deletable ?: true
+    /** 未登記的檔案一律回傳 false：不知道它有沒有別處的副本，就不准刪。 */
+    fun isJanitorDeletable(context: Context, path: String): Boolean = synchronized(lock) {
+        load(context)[path]?.janitorDeletable ?: false
     }
 
+    fun entry(context: Context, path: String): Entry? = synchronized(lock) { load(context)[path] }
+
     /**
-     * 程序啟動時的調解：上一輪若非正常結束，`recording` 旗標會殘留。
-     * 新程序必定沒有存活的編碼器，故一律把 recording 清為 false，
-     * 並依檔案是否仍存在移除孤兒記錄。留下的 publish/backup pending 會被後續流程接手。
+     * 程序啟動時呼叫（SurveillanceApp.onCreate）。
+     *  1. 清掉殘留的 recording 旗標——新行程不可能有存活的編碼器
+     *  2. 移除檔案已不存在的孤兒記錄
+     *  3. 遷移 v12 的 pendingPublishPaths：升級後那些發布失敗的檔案
+     *     既不在帳本裡（不受保護、不會被重試），也只剩暫存區這一份
      */
     fun reconcileOnStartup(context: Context) = mutate(context, durable = true) { map ->
-        val it = map.entries.iterator()
         var fixed = 0
-        while (it.hasNext()) {
-            val e = it.next()
-            if (!java.io.File(e.key).exists()) { it.remove(); continue }
-            if (e.value.recording) { map[e.key] = e.value.copy(recording = false); fixed++ }
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (!File(e.key).exists()) { iter.remove(); continue }
+            if (e.value.recording) { e.setValue(e.value.copy(recording = false)); fixed++ }
         }
         if (fixed > 0) Log.w(TAG, "調解 $fixed 筆殘留的錄製中標記（上次非正常結束）")
+
+        val settings = SettingsManager(context)
+        val legacy = settings.pendingPublishPaths
+        if (legacy.isNotEmpty()) {
+            var migrated = 0
+            legacy.forEach { p ->
+                if (File(p).exists() && map[p] == null) {
+                    map[p] = Entry(p, "legacy", recording = false, publishPending = true,
+                        backupPending = false, published = false)
+                    migrated++
+                }
+            }
+            settings.pendingPublishPaths = emptySet()
+            Log.i(TAG, "遷移 v12 待發布檔 $migrated 筆")
+        }
     }
 
-    /**
-     * 清理指定 session 的記錄。
-     * **只清自己這個 session**——舊 session 的 cleanup 若把整份帳本清空，
-     * 會連新 session 剛建立的保護標記一起抹掉，導致新錄音檔被保留政策刪除。
-     */
+    /** 只清自己這個 session 的 recording 旗標，不碰其他 session。 */
     fun clearSessionRecordingFlags(context: Context, sessionTag: String) = mutate(context, durable = true) { map ->
         map.values.filter { it.sessionTag == sessionTag && it.recording }.forEach {
             map[it.path] = it.copy(recording = false)

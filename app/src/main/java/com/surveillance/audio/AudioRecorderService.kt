@@ -347,10 +347,16 @@ class AudioRecorderService : Service() {
     private fun triggerBookmark() {
         if (!isRecording.get()) return
         // 非同步：pre-roll 傾倒與編碼在背景執行，避免卡住主執行緒造成 ANR
-        chunkedRecorder.triggerBookmark { file ->
-            if (file != null) broadcastStatus("bookmark", file.absolutePath)
-            else broadcastStatus("bookmark_failed", "Bookmark 建立失敗或已有標記進行中")
-        }
+        chunkedRecorder.triggerBookmark(
+            onResult = { file ->
+                if (file != null) broadcastStatus("bookmark", file.absolutePath)
+                else broadcastStatus("bookmark_failed", "Bookmark 建立失敗或已有標記進行中")
+            },
+            onCompleted = { ok, file ->
+                if (ok) broadcastStatus("bookmark_completed", file?.absolutePath)
+                else broadcastStatus("bookmark_failed", "重點片段錄製中斷，已保留已錄部分")
+            }
+        )
     }
 
     private fun startHeartbeat() {

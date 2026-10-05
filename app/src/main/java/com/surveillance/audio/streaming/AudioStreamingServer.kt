@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
 
     private val clients = ConcurrentHashMap<PipedOutputStream, ClientStreamer>()
+    private val admitLock = Any()
 
     /** 所有客戶端共用一個 scope，集中管理生命週期；個別取消靠各自的 Job。 */
     private val clientScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -59,16 +60,21 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
             Log.w(TAG, "拒絕未授權的串流請求")
             return newFixedLengthResponse(Response.Status.UNAUTHORIZED, "text/plain", "Unauthorized")
         }
-        if (clients.size >= MAX_CLIENTS) {
-            Log.w(TAG, "連線數已達上限 $MAX_CLIENTS，拒絕新連線")
-            return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, "text/plain", "Too many clients")
-        }
-
+        // 「檢查人數＋加入」必須是同一個原子操作。ConcurrentHashMap 只保證
+        // 單一操作安全，兩個請求同時進來都可能看到 size < 上限而一起加入。
         return try {
             val pipedInput = PipedInputStream(PIPE_BUFFER_SIZE)
             val pipedOutput = PipedOutputStream(pipedInput)
-            val streamer = ClientStreamer(pipedOutput, clientScope) { clients.remove(it.outputStream) }
-            clients[pipedOutput] = streamer
+            val admitted = synchronized(admitLock) {
+                if (clients.size >= MAX_CLIENTS) null
+                else ClientStreamer(pipedOutput, clientScope) { clients.remove(it.outputStream) }
+                    .also { clients[pipedOutput] = it }
+            }
+            if (admitted == null) {
+                try { pipedOutput.close() } catch (_: Exception) {}
+                Log.w(TAG, "連線數已達上限 $MAX_CLIENTS，拒絕新連線")
+                return newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, "text/plain", "Too many clients")
+            }
             Log.i(TAG, "新客戶端連線，目前 ${clients.size} 個")
             newChunkedResponse(Response.Status.OK, "audio/aac", pipedInput).apply {
                 addHeader("Cache-Control", "no-store")

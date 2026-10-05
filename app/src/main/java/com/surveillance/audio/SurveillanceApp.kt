@@ -29,6 +29,11 @@ class SurveillanceApp : Application() {
         }
         // 新程序啟動 = 必定沒有活的 encoder，清除上次非正常結束殘留的「錄製中」標記，
         // 否則那些檔案會被同步與播放永久跳過。
+        // 帳本調解：清殘留的錄製中旗標、移除孤兒、遷移 v12 待發布清單。
+        // 第十三輪寫了這個方法卻從未呼叫，強制關閉後那些檔案會永遠顯示錄製中、
+        // 無法播放，也永遠不被清理。
+        try { com.surveillance.audio.storage.RecordingLedger.reconcileOnStartup(this) }
+        catch (e: Exception) { Log.e("SurveillanceApp", "帳本調解失敗", e) }
         try { StorageManager(this).reconcileStaleActiveFiles() }
         catch (e: Exception) { Log.e("SurveillanceApp", "調解殘留標記失敗", e) }
     }

@@ -21,6 +21,7 @@ import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.streaming.AudioStreamingServer
 import com.surveillance.audio.upload.AudioUploadWorker
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -56,6 +57,8 @@ class ChunkedAudioRecorder(private val context: Context) {
     @Volatile private var bookmarkEncoder: AacAudioEncoder? = null
     @Volatile private var bookmarkFile: File? = null
     @Volatile private var bookmarkJob: Job? = null
+    /** Bookmark 真正結束時的回呼（成功與否, 檔案）。只會被呼叫一次。 */
+    @Volatile private var bookmarkCompletion: ((Boolean, File?) -> Unit)? = null
     @Volatile private var bookmarkStartSamples = 0L
     @Volatile private var bookmarkPreRollSamples = 0L
     private val bookmarkBusy = AtomicBoolean(false)
@@ -74,6 +77,7 @@ class ChunkedAudioRecorder(private val context: Context) {
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var isPaused = false
     private var recordJob: Job? = null
+    @Volatile private var commands: Channel<Cmd>? = null
     private var chunkIndex = 0
     /** 每個錄音 session 的短識別碼，避免同秒重啟造成檔名碰撞 */
     private var sessionTag: String = ""
@@ -122,8 +126,13 @@ class ChunkedAudioRecorder(private val context: Context) {
         backoffMs = 1000L
         readErrorCount = 0
 
-        // 重建 scope：上一輪 cleanup() 已將舊 scope cancel
+        // 重建 scope：上一輪清理時已將舊 scope cancel
         scope = createNewScope()
+
+        // 命令通道：暫停／恢復依序處理
+        val cmdChannel = Channel<Cmd>(Channel.UNLIMITED)
+        commands = cmdChannel
+        scope.launch { for (cmd in cmdChannel) rotateMutex.withLock { applyCommand(cmd) } }
 
         val channels = if (settings.isMono) 1 else 2
         val bytesPerSample = channels * 2
@@ -230,7 +239,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 Log.e(TAG, "錄音主迴圈異常", e)
                 broadcastError("錄音過程中斷: ${e.message}")
             } finally {
-                cleanup()
+                cleanupSafely()
             }
         }
         Log.d(TAG, "錄音已啟動")
@@ -308,33 +317,54 @@ class ChunkedAudioRecorder(private val context: Context) {
         audioRecord = null
     }
 
+    /**
+     * 暫停／恢復都送進同一個命令通道，由單一消費者依序在 rotateMutex 內執行。
+     *
+     * 舊版各自 scope.launch，而且在取得鎖之前就先改 isPaused。
+     * 快速按「暫停→恢復」時兩個協程的執行順序不保證：
+     * 恢復先建好新 encoder、暫停後到又把它關掉，最後 isPaused=false、
+     * currentEncoder=null——UI 顯示錄音中，但之後的聲音完全沒寫進檔案。
+     * 通道保證「先送先做」，狀態也只在鎖內改變。
+     */
     fun pause() {
-        if (!isRunning.get() || isPaused) return
-        isPaused = true
-        currentState = State.PAUSED
-        scope.launch {
-            rotateMutex.withLock {
+        if (!isRunning.get()) return
+        commands?.trySend(Cmd.PAUSE)
+    }
+
+    fun resume() {
+        if (!isRunning.get()) return
+        commands?.trySend(Cmd.RESUME)
+    }
+
+    private enum class Cmd { PAUSE, RESUME }
+
+    /** 呼叫端必須持有 rotateMutex。 */
+    private suspend fun applyCommand(cmd: Cmd) {
+        if (!isRunning.get()) return
+        when (cmd) {
+            Cmd.PAUSE -> {
+                if (isPaused) return
+                isPaused = true
+                currentState = State.PAUSED
                 val enc = currentEncoder
                 val f = lastFile
                 currentEncoder = null
                 lastFile = null
-                // 順序與 rotate 一致：必須等 encoder 完全停止（檔案已 flush 關閉）
-                // 才把檔案從「錄製中」清單移除，否則 UI／Worker 會在
-                // MediaCodec 仍在寫尾端時就認定該檔可用。
+                // 先停 encoder（檔案 flush 關閉）才更新錄製中清單，與 rotate 一致
                 try { enc?.stop() } catch (_: Exception) {}
                 publishActiveFiles()
                 f?.let { enqueueIfValid(it) }
+                Log.d(TAG, "已暫停錄音")
+            }
+            Cmd.RESUME -> {
+                if (!isPaused) return
+                // 先建好 encoder 再解除暫停，錄音迴圈恢復時 encoder 已就緒
+                rotateEncoderInternal(allowWhilePaused = true)
+                isPaused = false
+                currentState = State.RECORDING
+                Log.d(TAG, "已恢復錄音")
             }
         }
-        Log.d(TAG, "已暫停錄音")
-    }
-
-    fun resume() {
-        if (!isRunning.get() || !isPaused) return
-        isPaused = false
-        currentState = State.RECORDING
-        scope.launch { rotateMutex.withLock { rotateEncoderInternal() } }
-        Log.d(TAG, "已恢復錄音")
     }
 
     fun forceRotateChunk() { if (isRunning.get() && !isPaused) shouldRotate.set(true) }
@@ -348,7 +378,12 @@ class ChunkedAudioRecorder(private val context: Context) {
      *
      * @param onResult 完成時回呼，失敗為 null。在背景執行緒呼叫。
      */
-    fun triggerBookmark(onResult: (File?) -> Unit) {
+    /**
+     * @param onResult    Bookmark「開始」的結果（已接上即時軌，後 7 分鐘仍在錄）
+     * @param onCompleted Bookmark「結束」：成功收尾或中途失效。
+     *   舊版只在開始時回報，UI 便以為檔案已完成，但其實還要再錄 7 分鐘。
+     */
+    fun triggerBookmark(onResult: (File?) -> Unit, onCompleted: ((Boolean, File?) -> Unit)? = null) {
         if (!isRunning.get()) { onResult(null); return }
         val dir = recordingsDir ?: run { onResult(null); return }
         // 同一時間只允許一個 Bookmark
@@ -366,7 +401,8 @@ class ChunkedAudioRecorder(private val context: Context) {
             var ok = false
             var encoder: AacAudioEncoder? = null
             try {
-                encoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file)
+                encoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file,
+                    onFatal = { reason -> handleBookmarkFatal(reason) })
                 encoder.start()
                 val enc = encoder
 
@@ -384,9 +420,13 @@ class ChunkedAudioRecorder(private val context: Context) {
                 // 追趕：編碼 pre-roll（可能長達數 MB）期間錄音仍在繼續，
                 // 那段音訊既不在快照裡、也還沒被即時軌收到。
                 // 逐輪把落差編掉；每一輪落差都會大幅縮小，很快收斂到可忽略。
-                repeat(MAX_CATCHUP_PASSES) {
-                    if (bookmarkBuffer.pendingSince(mark) <= HANDOFF_THRESHOLD_BYTES) return@repeat
-                    val delta = bookmarkBuffer.copySince(mark) ?: return@repeat
+                // 用 for + break 明確表達「落差夠小就停止追趕」。
+                // 舊版用 repeat + return@repeat，那只等於 continue，
+                // 剩下的輪次照跑——結果雖由最後的原子交接兜住，但語意容易被誤讀。
+                for (pass in 0 until MAX_CATCHUP_PASSES) {
+                    if (enc.hasFailed) break
+                    if (bookmarkBuffer.pendingSince(mark) <= HANDOFF_THRESHOLD_BYTES) break
+                    val delta = bookmarkBuffer.copySince(mark) ?: break
                     mark = delta.mark
                     enc.encode(delta.data, 0, delta.data.size, ptsUs())
                     encodedSamples += delta.data.size / bytesPerSample
@@ -400,8 +440,8 @@ class ChunkedAudioRecorder(private val context: Context) {
                 // 需要防護的其實只有「啟用」這個瞬間與並行 stop() 的競爭，
                 // 因此在鎖內重新確認 isRunning，未在錄音就不啟用。
                 val activated = bookmarkBuffer.handoffSince(mark) { tail ->
-                    if (!isRunning.get()) {
-                        false   // 期間已停止錄音，放棄啟用
+                    if (!isRunning.get() || enc.hasFailed) {
+                        false   // 期間已停止錄音或編碼器已失效，放棄啟用
                     } else {
                         if (tail != null) {
                             enc.encode(tail.data, 0, tail.data.size, ptsUs())
@@ -423,21 +463,30 @@ class ChunkedAudioRecorder(private val context: Context) {
                     return@launch      // ok 仍為 false，由 finally 釋放 bookmarkBusy
                 }
                 publishActiveFiles()
+                bookmarkCompletion = onCompleted
 
                 bookmarkJob = scope.launch {
                     try {
                         delay(POST_ROLL_SECONDS * 1000L)
                     } finally {
-                        rotateMutex.withLock {
-                            val e2 = bookmarkEncoder
-                            val f2 = bookmarkFile
-                            bookmarkEncoder = null
-                            bookmarkFile = null
-                            try { e2?.stop() } catch (_: Exception) {}
-                            publishActiveFiles()
-                            f2?.let { enqueueIfValid(it) }
+                        // NonCancellable：此 Job 可能被取消（停止錄音、Bookmark 失效）。
+                        // 在已取消的協程裡呼叫可掛起的 withLock 會立刻拋出，
+                        // 舊版因此跳過 bookmarkBusy.set(false)，該次錄音之後再也無法標記重點。
+                        withContext(NonCancellable) {
+                            rotateMutex.withLock {
+                                val e2 = bookmarkEncoder
+                                val f2 = bookmarkFile
+                                val done = bookmarkCompletion
+                                bookmarkEncoder = null
+                                bookmarkFile = null
+                                bookmarkCompletion = null
+                                try { e2?.stop() } catch (_: Exception) {}
+                                publishActiveFiles()
+                                f2?.let { enqueueIfValid(it) }
+                                if (f2 != null) try { done?.invoke(true, f2) } catch (_: Exception) {}
+                            }
+                            bookmarkBusy.set(false)
                         }
-                        bookmarkBusy.set(false)
                     }
                 }
 
@@ -466,12 +515,12 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     /** 呼叫端必須已持有 rotateMutex。 */
-    private suspend fun rotateEncoderInternal() {
+    private suspend fun rotateEncoderInternal(allowWhilePaused: Boolean = false) {
         val dir = recordingsDir ?: return
         // 取得鎖之後重新確認狀態：pause() 與錄音迴圈的 rotate 可能同時競逐此鎖，
         // 若 pause 先取得鎖並關閉 encoder，這裡不再檢查就會又開一個檔案，
         // 產生一個暫停期間完全沒有資料、卻仍被排入上傳的空檔。
-        if (!isRunning.get() || isPaused) return
+        if (!isRunning.get() || (isPaused && !allowWhilePaused)) return
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val newFile = File(dir, "REC_${timestamp}_${sessionTag}_${chunkIndex}.aac")
         val newEncoder = AacAudioEncoder(
@@ -480,12 +529,20 @@ class ChunkedAudioRecorder(private val context: Context) {
             isMono = settings.isMono,
             outputFile = newFile,
             onAacFrameReady = { frame -> try { streamingServer?.broadcast(frame) } catch (_: Exception) {} },
-            onFatalIo = { reason -> handleFatalIo(reason) }
+            onFatal = { reason -> handleFatal(reason) }
         )
         try {
             newEncoder.start()
         } catch (e: Exception) {
-            Log.e(TAG, "新 Encoder 建立失敗，沿用舊 Encoder", e)
+            val old = currentEncoder
+            if (old == null || old.hasFailed) {
+                // 沒有可沿用的舊 encoder（首次啟動或暫停後恢復）。
+                // 舊版在此直接 return：currentEncoder 維持 null，錄音迴圈照跑、
+                // UI 顯示錄音中，但沒有任何資料寫進檔案。
+                handleFatal("無法建立編碼器：${e.message ?: e.javaClass.simpleName}")
+            } else {
+                Log.e(TAG, "新 Encoder 建立失敗，沿用舊 Encoder 繼續寫入", e)
+            }
             return
         }
 
@@ -512,15 +569,27 @@ class ChunkedAudioRecorder(private val context: Context) {
         currentState = State.IDLE
         isPaused = false
         try { audioRecord?.stop() } catch (_: Exception) {}
-        // 非阻塞：等錄音協程自然結束後 cleanup()
+        // 非阻塞：等錄音協程自然結束後清理
         scope.launch {
             try { recordJob?.join() } catch (_: Exception) {}
-            cleanup()
+            cleanupSafely()
         }
     }
 
-    private fun cleanup() {
+    /**
+     * 經過 rotateMutex 的清理。舊版 cleanup 直接讀寫 currentEncoder／bookmark 等參考，
+     * 可能與 pause、resume、rotate、Bookmark 收尾同時執行，造成重複關閉或漏排上傳。
+     * 以 NonCancellable 包住：在已被取消的協程 finally 中也要完整跑完。
+     */
+    private suspend fun cleanupSafely() = withContext(NonCancellable) {
+        rotateMutex.withLock { cleanupLocked() }
+    }
+
+    /** 呼叫端必須持有 rotateMutex。 */
+    private fun cleanupLocked() {
         if (!cleanedUp.compareAndSet(false, true)) return
+        commands?.close()
+        commands = null
         try {
             val enc = currentEncoder
             currentEncoder = null
@@ -531,10 +600,15 @@ class ChunkedAudioRecorder(private val context: Context) {
             bookmarkJob?.cancel()
             bookmarkJob = null
             val bmEnc = bookmarkEncoder
+            val bmFile = bookmarkFile
+            val bmDone = bookmarkCompletion
             bookmarkEncoder = null
+            bookmarkCompletion = null
             try { bmEnc?.stop() } catch (_: Exception) {}
-            bookmarkFile?.let { enqueueIfValid(it) }
+            bmFile?.let { enqueueIfValid(it) }
             bookmarkFile = null
+            // 錄音停止時 Bookmark 提前結束：檔案完整但較短，仍算完成
+            if (bmFile != null) try { bmDone?.invoke(true, bmFile) } catch (_: Exception) {}
             bookmarkBusy.set(false)
 
             safeReleaseAudioRecord()
@@ -565,66 +639,50 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     /**
-     * 分段收尾：登記狀態 → 發布 → 交給備份。
-     *
-     * 所有階段都寫進帳本，暫存檔的刪除只由一個判準決定：
-     * 三個 pending（recording / publish / backup）全部清空。
-     * 這樣「等備份的暫存檔」自然受保留政策保護，
-     * 不會再出現「檔案被刪 → Worker 看到不存在 → 回報成功 → 雲端是空的」。
+     * 分段收尾。可能在錄音執行緒上被呼叫（分段輪替），所以這裡只做一件事：
+     * 把檔案丟進發布佇列（微秒級）。登記、整檔複製、排備份、清理暫存
+     * 全部在 PublishQueue 的背景執行緒上依序完成。
+     * 舊版在此同步複製整個分段檔，錄音執行緒被卡住導致每個分段交界都掉音。
      */
     private fun enqueueIfValid(f: File) {
         if (!f.exists() || f.length() <= 0L) { RecordingLedger.forget(context, f.absolutePath); return }
-        val path = f.absolutePath
-        try {
-            val store = StoreFactory.create(context)
-            val needPublish = store !is AppPrivateStore
-            val needBackup = backupEnabled()
-
-            RecordingLedger.markClosed(context, path, needPublish = needPublish, needBackup = needBackup)
-
-            if (needPublish) {
-                if (store.publish(f)) {
-                    Log.i(TAG, "已發布至 ${store.describe()}: ${f.name}")
-                    RecordingLedger.markPublished(context, path)
-                } else {
-                    // 發布失敗：暫存檔是唯一副本，帳本中 publishPending 維持 true，
-                    // 保留政策不會刪它，PendingPublisher 之後會重試。
-                    Log.w(TAG, "發布失敗，待重試: ${f.name}")
-                }
-            }
-
-            if (needBackup) {
-                AudioUploadWorker.enqueue(context, f)
-            }
-            // 三個階段都不需要（目的地即暫存區且未開備份）就直接放行
-            settings.activeRecordingPaths = RecordingLedger.recordingPaths(context)
-            StagingJanitor.sweepOne(context, f)
-        } catch (e: Exception) {
-            Log.e(TAG, "收尾流程異常，保留暫存檔", e)
-        }
+        PublishQueue.submitClosed(context, f)
     }
 
     /**
-     * 雲端備份是否有效。
-     * API 21+ 需要使用者選過 SAF 備份資料夾；
-     * Android 4.4 沒有 SAF，走固定公開資料夾，只要開關打開就成立——
-     * 舊版一律檢查 backupFolderUri，導致 4.4 的自動備份永遠不會被排程。
-     */
-    private fun backupEnabled(): Boolean {
-        if (!settings.cloudBackupEnabled) return false
-        return if (Compat.hasStorageAccessFramework) settings.backupFolderUri != null else true
-    }
-
-    /**
-     * 儲存寫入失敗：立即終止整個錄音 session 並明確通知使用者。
+     * 主軌無法繼續錄音（儲存寫入失敗、MediaCodec 失常、無法建立編碼器）：
+     * 立即終止整個 session 並明確通知使用者。
      * 不能只記 log 讓 UI 繼續顯示「錄音中」——那會讓使用者以為有錄到。
      */
-    private fun handleFatalIo(reason: String) {
+    private fun handleFatal(reason: String) {
         if (!isRunning.get()) return
-        Log.e(TAG, "儲存寫入失敗，終止錄音: $reason")
-        broadcastError("儲存空間無法寫入（$reason），錄音已停止")
+        Log.e(TAG, "錄音異常終止: $reason")
+        broadcastError("$reason，錄音已停止")
         isRunning.set(false)
         try { audioRecord?.stop() } catch (_: Exception) {}
+    }
+
+    /**
+     * Bookmark 軌失效：只收掉 Bookmark，主錄音照常進行。
+     * （若是磁碟滿這類共通原因，主軌稍後也會自己觸發 handleFatal。）
+     */
+    private fun handleBookmarkFatal(reason: String) {
+        Log.e(TAG, "Bookmark 編碼器失效（主錄音不受影響）: $reason")
+        val done = bookmarkCompletion
+        bookmarkCompletion = null
+        scope.launch {
+            rotateMutex.withLock {
+                val enc = bookmarkEncoder
+                val f = bookmarkFile
+                bookmarkEncoder = null
+                bookmarkFile = null
+                try { enc?.stop() } catch (_: Exception) {}
+                publishActiveFiles()
+                f?.let { enqueueIfValid(it) }
+                try { done?.invoke(false, f) } catch (_: Exception) {}
+            }
+            bookmarkJob?.cancel()
+        }
     }
 
     private fun broadcastError(msg: String) {

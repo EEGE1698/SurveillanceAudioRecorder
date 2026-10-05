@@ -59,7 +59,11 @@ class MainActivity : AppCompatActivity() {
                     "bookmark" -> {
                         val path = intent.getStringExtra("extra")
                         val name = path?.substringAfterLast('/') ?: ""
-                        Toast.makeText(this@MainActivity, "重點已標記: $name", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "開始擷取重點（前 3 分＋後 7 分），完成後會通知", Toast.LENGTH_LONG).show()
+                    }
+                    "bookmark_completed" -> {
+                        val name = intent.getStringExtra("extra")?.substringAfterLast('/') ?: ""
+                        Toast.makeText(this@MainActivity, "重點片段已完成：$name", Toast.LENGTH_SHORT).show()
                     }
                     "bookmark_failed" -> {
                         val msg = intent.getStringExtra("extra") ?: "Bookmark 建立失敗"
@@ -111,11 +115,20 @@ class MainActivity : AppCompatActivity() {
         updateUIState()
     }
 
+    /**
+     * 開始錄音前重新確認「真正必要」的執行期權限。
+     *
+     * 舊版對 FOREGROUND_SERVICE_MICROPHONE 做執行期請求——那是安裝期權限，
+     * 宣告在 Manifest 即生效，請求它沒有意義；真正需要使用者同意的
+     * RECORD_AUDIO 反而沒在按下開始時再確認，拒絕後要到服務啟動才失敗。
+     * READ_PHONE_STATE 只用於來電切斷分段，屬選用，拒絕也不擋錄音。
+     */
     private fun startRecording() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.FOREGROUND_SERVICE_MICROPHONE) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.FOREGROUND_SERVICE_MICROPHONE), 101); return
-            }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 102)
+            Toast.makeText(this, "需要麥克風權限才能錄音", Toast.LENGTH_SHORT).show()
+            return
         }
         val source = when (toggleSource.checkedButtonId) {
             R.id.btnSourceBluetooth -> AudioRouteManager.AudioSource.BLUETOOTH_SCO
@@ -287,6 +300,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (grantResults.any { it != PackageManager.PERMISSION_GRANTED }) Toast.makeText(this, "需要權限才能錄音", Toast.LENGTH_LONG).show()
+        // 只有麥克風被拒才是阻擋性的；電話、通知、藍牙被拒時各自降級
+        val micDenied = permissions.indices.any {
+            permissions[it] == Manifest.permission.RECORD_AUDIO &&
+                grantResults.getOrNull(it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (micDenied) Toast.makeText(this, "未授予麥克風權限，無法錄音", Toast.LENGTH_LONG).show()
     }
 }

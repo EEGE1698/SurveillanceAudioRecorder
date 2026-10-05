@@ -61,8 +61,13 @@ class RecordHistoryActivity : AppCompatActivity() {
             val store = StoreFactory.create(this)
             val published = store.list()
             val staging = StoreFactory.staging(this)
+            // 只有帳本中 publishPending 的才是「待發布」（目的地還沒有副本）。
+            // 已發布、只是在等雲端備份的暫存檔，目的地已有一份，不重複列出。
+            val pendingSet = RecordingLedger.publishPendingPaths(this).toSet()
             val pending = if (store.describe() == staging.describe()) emptyList()
-                          else staging.list().map { it.copy(name = it.name + "（待發布）") }
+                          else staging.list()
+                              .filter { it.file?.absolutePath in pendingSet }
+                              .map { it.copy(name = it.name + "（待發布）") }
             val all = (published + pending).sortedByDescending { it.lastModified }
             val desc = StoreFactory.effectiveDescription(this)
             runOnUiThread {

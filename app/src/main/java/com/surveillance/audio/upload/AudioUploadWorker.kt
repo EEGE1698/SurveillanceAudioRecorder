@@ -44,7 +44,10 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             val p = inputData.getString(KEY_FILE_PATH)
             Log.e(TAG, "已重試 $runAttemptCount 次仍失敗，放棄：$p")
             // 必須解除 backupPending，否則該暫存檔會永遠卡在保護名單、無法清理
-            p?.let { RecordingLedger.markBackedUp(applicationContext, it) }
+            p?.let {
+                RecordingLedger.markBackedUp(applicationContext, it)
+                StagingJanitor.sweepOne(applicationContext, File(it))
+            }
             return Result.failure()
         }
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()

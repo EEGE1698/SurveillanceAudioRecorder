@@ -29,20 +29,30 @@ class AacAudioEncoder(
     private val outputFile: File,
     private val onAacFrameReady: ((ByteArray) -> Unit)? = null,
     /**
-     * 檔案寫入失敗時回報（SD 卡拔除、磁碟滿、儲存變唯讀、I/O 錯誤）。
+     * 無法繼續編碼時回報：檔案寫入失敗（SD 卡拔除、磁碟滿、唯讀、I/O 錯誤），
+     * 以及 MediaCodec 本身失常（狀態錯誤、拿不到 input buffer、長時間無空位）。
      * 這類錯誤**絕不可靜默吞掉**：吞掉的話編碼器會繼續跑、
      * AudioRecord 繼續收音、UI 還顯示「錄音中」，
      * 但音訊其實完全沒有落盤——使用者以為錄到了，實際什麼都沒有。
      * 對一個以「突然中斷保護」為核心需求的 App，這是最危險的失效模式。
      */
-    private val onFatalIo: ((String) -> Unit)? = null
+    private val onFatal: ((String) -> Unit)? = null
 ) {
     private var mediaCodec: MediaCodec? = null
     private var outputStream: BufferedOutputStream? = null
     @Volatile private var isActive = false
-    /** 是否已發生無法復原的寫入失敗 */
-    @Volatile private var ioFailed = false
-    val hasIoFailure: Boolean get() = ioFailed
+    /** 是否已發生無法復原的錯誤（只回報一次） */
+    @Volatile private var failed = false
+    val hasFailed: Boolean get() = failed
+
+    /** 標記失效並回報。呼叫端須持有 codecLock。 */
+    private fun failLocked(reason: String) {
+        if (failed) return
+        failed = true
+        isActive = false
+        Log.e(TAG, "編碼器失效：$reason")
+        try { onFatal?.invoke(reason) } catch (_: Exception) {}
+    }
 
     /** 保護 MediaCodec 不被跨執行緒並發存取 */
     private val codecLock = Any()
@@ -71,26 +81,45 @@ class AacAudioEncoder(
     private var chunkScratch = ByteArray(INITIAL_SCRATCH_SIZE)
     private var frameScratch = ByteArray(INITIAL_SCRATCH_SIZE + ADTS_HEADER_SIZE)
 
+    /**
+     * 啟動編碼器。任何一步失敗都會完整清理後再拋出：
+     * 舊版先開 FileOutputStream 才建 MediaCodec，configure/start 失敗時
+     * isActive 仍為 false，stop() 會直接 return，串流永遠不會被關——
+     * 造成檔案描述元洩漏與 0 位元組殘檔。
+     */
     fun start() {
         synchronized(codecLock) {
-            outputFile.parentFile?.mkdirs()
-            outputStream = BufferedOutputStream(FileOutputStream(outputFile), 32 * 1024)
-            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, chanCfg).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
+            check(!isActive) { "Encoder 已啟動" }
+            var stream: BufferedOutputStream? = null
+            var codec: MediaCodec? = null
+            try {
+                outputFile.parentFile?.mkdirs()
+                stream = BufferedOutputStream(FileOutputStream(outputFile), 32 * 1024)
+                val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, chanCfg).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
+                }
+                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.start()
+                if (legacyBuffers) {
+                    @Suppress("DEPRECATION")
+                    legacyInputBuffers = codec.inputBuffers
+                    @Suppress("DEPRECATION")
+                    legacyOutputBuffers = codec.outputBuffers
+                }
+                outputStream = stream
+                mediaCodec = codec
+                isActive = true
+            } catch (e: Exception) {
+                try { codec?.release() } catch (_: Exception) {}
+                try { stream?.close() } catch (_: Exception) {}
+                outputFile.delete()
+                legacyInputBuffers = null
+                legacyOutputBuffers = null
+                throw e
             }
-            mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
-            if (legacyBuffers) {
-                @Suppress("DEPRECATION")
-                legacyInputBuffers = mediaCodec?.inputBuffers
-                @Suppress("DEPRECATION")
-                legacyOutputBuffers = mediaCodec?.outputBuffers
-            }
-            isActive = true
         }
     }
 
@@ -109,6 +138,18 @@ class AacAudioEncoder(
      * （Bookmark 一次傾倒 3 分鐘 PCM 時尤其嚴重）。
      * 每一批依已寫入的 sample 數推算對應 PTS。
      */
+    /**
+     * 分段寫入編碼。
+     *
+     * 失敗處理（第十四輪修正）：舊版遇到 MediaCodec 例外、拿到 null 的 input buffer、
+     * 或長時間沒有空位時只是 break，剩下的 PCM 被靜默丟掉——
+     * 而呼叫端照樣推進 totalSamples，時間軸往前跳、音訊卻缺了一段，
+     * AudioRecord 繼續收音、UI 繼續顯示錄音中。這和磁碟寫入失敗一樣是「假錄音」。
+     * 現在一律視為致命錯誤回報，由錄音器終止並通知使用者。
+     *
+     * null input buffer 另一個問題：已 dequeue 的 index 沒有 queue 回去，
+     * codec 的可用 buffer 會被逐漸耗盡。
+     */
     fun encode(buffer: ByteArray, offset: Int, length: Int, ptsUs: Long) {
         if (!isActive || length <= 0) return
         synchronized(codecLock) {
@@ -121,32 +162,30 @@ class AacAudioEncoder(
                 try {
                     val inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
                     if (inputIndex >= 0) {
-                        starvedRetries = 0
                         val input = inputBufferAt(codec, inputIndex)
-                        if (input != null) {
-                            input.clear()
-                            val toWrite = minOf(length - bytesWritten, input.remaining())
-                            input.put(buffer, offset + bytesWritten, toWrite)
-                            val batchPtsUs = ptsUs +
-                                    (bytesWritten / bytesPerSample) * 1_000_000L / sampleRate
-                            codec.queueInputBuffer(inputIndex, 0, toWrite, batchPtsUs, 0)
-                            bytesWritten += toWrite
-                        } else {
-                            // 拿不到 buffer，避免死轉
-                            if (++starvedRetries >= MAX_STARVED_RETRIES) break
+                        if (input == null) {
+                            // index 已被我們取走，必須歸還；歸還後視為 codec 失常
+                            try { codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0) } catch (_: Exception) {}
+                            failLocked("MediaCodec 回傳空的 input buffer（index=$inputIndex）")
+                            return
                         }
-                    } else {
-                        // 編碼器暫時沒有空位：先排空輸出騰出空間，超過上限就放棄本批
-                        if (++starvedRetries >= MAX_STARVED_RETRIES) {
-                            Log.w(TAG, "input buffer 長時間不可用，捨棄剩餘 ${length - bytesWritten} bytes")
-                            break
-                        }
+                        starvedRetries = 0
+                        input.clear()
+                        val toWrite = minOf(length - bytesWritten, input.remaining())
+                        input.put(buffer, offset + bytesWritten, toWrite)
+                        val batchPtsUs = ptsUs +
+                                (bytesWritten / bytesPerSample) * 1_000_000L / sampleRate
+                        codec.queueInputBuffer(inputIndex, 0, toWrite, batchPtsUs, 0)
+                        bytesWritten += toWrite
+                    } else if (++starvedRetries >= MAX_STARVED_RETRIES) {
+                        failLocked("MediaCodec 長時間沒有可用 input buffer，" +
+                                "未能送入 ${length - bytesWritten} bytes")
+                        return
                     }
                     drainOutput(endOfStream = false)
-                } catch (e: IllegalStateException) {
-                    Log.e(TAG, "encode 狀態異常", e); break
                 } catch (e: Exception) {
-                    Log.e(TAG, "encode 錯誤", e); break
+                    failLocked("MediaCodec 編碼例外：${e.javaClass.simpleName} ${e.message ?: ""}")
+                    return
                 }
             }
         }
@@ -160,13 +199,16 @@ class AacAudioEncoder(
 
     /** 呼叫端必須已持有 codecLock。 */
     private fun stopLocked() {
-        if (!isActive) return
+        // 不能只看 isActive：失效（failed）後 isActive 已為 false，
+        // 但 codec 與輸出串流仍未釋放，必須照樣清理。
+        if (mediaCodec == null && outputStream == null) return
+        val wasActive = isActive
         isActive = false
         val codec = mediaCodec
         try {
-            if (codec != null) {
-                // EOS 必須盡力送出：送不出去的話，codec 內部緩衝的最後幾幀
-                // 永遠不會輸出，檔尾會被截斷。這裡用較長逾時多次嘗試。
+            // 只有正常運作中的 codec 才送 EOS 排空；已失效的 codec 狀態不可信，
+            // 對它送 EOS 只會再拋例外，直接釋放即可（已寫入的幀都已在檔案裡）。
+            if (codec != null && wasActive && !failed) {
                 var eosSent = false
                 for (attempt in 0 until MAX_EOS_SEND_ATTEMPTS) {
                     val idx = codec.dequeueInputBuffer(EOS_INPUT_TIMEOUT_US)
@@ -176,21 +218,20 @@ class AacAudioEncoder(
                         eosSent = true
                         break
                     }
-                    // 取不到 input buffer 通常是輸出塞住，先排空再試
                     drainOutput(endOfStream = false)
                 }
-                if (eosSent) {
-                    drainOutput(endOfStream = true)
-                } else {
+                if (eosSent) drainOutput(endOfStream = true)
+                else {
                     Log.w(TAG, "多次嘗試後仍無法送出 EOS，檔尾可能少數幀，僅排空現有輸出")
                     drainOutput(endOfStream = false)
                 }
-                codec.stop()
-                codec.release()
             }
+            try { codec?.stop() } catch (_: Exception) {}
         } catch (e: Exception) {
             Log.e(TAG, "Encoder 停止異常", e)
         } finally {
+            // release 放在 finally：前面任何一步拋例外都不能讓 codec 洩漏
+            try { codec?.release() } catch (_: Exception) {}
             try { outputStream?.flush(); outputStream?.close() } catch (_: Exception) {}
             mediaCodec = null
             outputStream = null
@@ -245,11 +286,7 @@ class AacAudioEncoder(
                             outputStream?.write(chunkScratch, 0, size)
                         } catch (e: Exception) {
                             Log.e(TAG, "檔案寫入失敗，音訊已無法落盤", e)
-                            if (!ioFailed) {
-                                ioFailed = true
-                                isActive = false          // 立即停止接受新資料
-                                onFatalIo?.invoke(e.message ?: "儲存空間無法寫入")
-                            }
+                            failLocked("儲存空間無法寫入：${e.message ?: "I/O 錯誤"}")
                             codec.releaseOutputBuffer(outputIndex, false)
                             return
                         }
