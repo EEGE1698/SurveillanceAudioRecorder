@@ -32,8 +32,15 @@ class SurveillanceApp : Application() {
         // 帳本調解：清殘留的錄製中旗標、移除孤兒、遷移 v12 待發布清單。
         // 第十三輪寫了這個方法卻從未呼叫，強制關閉後那些檔案會永遠顯示錄製中、
         // 無法播放，也永遠不被清理。
-        try { com.surveillance.audio.storage.RecordingLedger.reconcileOnStartup(this) }
-        catch (e: Exception) { Log.e("SurveillanceApp", "帳本調解失敗", e) }
+        // 調解帳本，並把上次被終止時錄到一半的分段送回正常收尾流程
+        // （發布到使用者選定位置、排入備份），否則它們會被擱置到保留政策刪除。
+        try {
+            val orphans = com.surveillance.audio.storage.RecordingLedger.reconcileOnStartup(this)
+            orphans.forEach {
+                com.surveillance.audio.storage.PublishQueue.submitClosed(this, java.io.File(it))
+            }
+            if (orphans.isNotEmpty()) Log.w("SurveillanceApp", "補收尾 ${orphans.size} 個中斷的分段")
+        } catch (e: Exception) { Log.e("SurveillanceApp", "帳本調解失敗", e) }
         try { StorageManager(this).reconcileStaleActiveFiles() }
         catch (e: Exception) { Log.e("SurveillanceApp", "調解殘留標記失敗", e) }
     }

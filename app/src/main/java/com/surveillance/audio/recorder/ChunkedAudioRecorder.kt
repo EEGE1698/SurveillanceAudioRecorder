@@ -14,6 +14,7 @@ import com.surveillance.audio.Compat
 import com.surveillance.audio.storage.AppPrivateStore
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.storage.PendingPublisher
+import com.surveillance.audio.storage.PublishQueue
 import com.surveillance.audio.storage.RecordingLedger
 import com.surveillance.audio.storage.StagingJanitor
 import com.surveillance.audio.SettingsManager
@@ -58,7 +59,14 @@ class ChunkedAudioRecorder(private val context: Context) {
     @Volatile private var bookmarkFile: File? = null
     @Volatile private var bookmarkJob: Job? = null
     /** Bookmark 真正結束時的回呼（成功與否, 檔案）。只會被呼叫一次。 */
-    @Volatile private var bookmarkCompletion: ((Boolean, File?) -> Unit)? = null
+    /**
+     * 用 AtomicReference 而非 @Volatile 欄位：取用點有三處——正常結束（持鎖）、
+     * cleanup（持鎖）、以及 handleBookmarkFatal（在編碼器回呼裡、**不持鎖**）。
+     * 「讀出來再設 null」若不是原子操作，鎖外那一處可能和鎖內同時讀到非空值，
+     * 回呼就會被呼叫兩次（一次成功、一次失敗）。getAndSet(null) 保證只有一方拿得到。
+     */
+    private val bookmarkCompletion =
+        java.util.concurrent.atomic.AtomicReference<((Boolean, File?) -> Unit)?>(null)
     @Volatile private var bookmarkStartSamples = 0L
     @Volatile private var bookmarkPreRollSamples = 0L
     private val bookmarkBusy = AtomicBoolean(false)
@@ -463,7 +471,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                     return@launch      // ok 仍為 false，由 finally 釋放 bookmarkBusy
                 }
                 publishActiveFiles()
-                bookmarkCompletion = onCompleted
+                bookmarkCompletion.set(onCompleted)
 
                 bookmarkJob = scope.launch {
                     try {
@@ -476,10 +484,9 @@ class ChunkedAudioRecorder(private val context: Context) {
                             rotateMutex.withLock {
                                 val e2 = bookmarkEncoder
                                 val f2 = bookmarkFile
-                                val done = bookmarkCompletion
+                                val done = bookmarkCompletion.getAndSet(null)
                                 bookmarkEncoder = null
                                 bookmarkFile = null
-                                bookmarkCompletion = null
                                 try { e2?.stop() } catch (_: Exception) {}
                                 publishActiveFiles()
                                 f2?.let { enqueueIfValid(it) }
@@ -556,9 +563,17 @@ class ChunkedAudioRecorder(private val context: Context) {
         // 順序很重要：必須等舊 encoder 完全停止（檔案已 flush 並關閉）
         // 才把舊檔從「錄製中」清單移除。若先移除，UI 會在 MediaCodec
         // 仍在寫尾端資料時就認定該檔可用，播放或上傳會拿到不完整的 AAC。
-        try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止異常", e) }
+        // 新檔先登記為錄製中；舊檔在帳本中仍維持錄製中，
+        // 直到發布執行緒停完舊編碼器、markClosed 之後才釋放。
         publishActiveFiles()
-        oldFile?.let { enqueueIfValid(it) }
+        // 舊編碼器的 stop()（EOS＋排空，最壞約 1.5 秒）不在此執行——
+        // 本函式常由錄音迴圈呼叫，同步停會讓 AudioRecord overrun，交給發布執行緒。
+        if (oldEncoder != null && oldFile != null) {
+            PublishQueue.submitStopThenClose(context, oldEncoder, oldFile)
+        } else {
+            try { oldEncoder?.stop() } catch (e: Exception) { Log.e(TAG, "舊 Encoder 停止異常", e) }
+            oldFile?.let { enqueueIfValid(it) }
+        }
     }
 
     fun stop() {
@@ -601,9 +616,8 @@ class ChunkedAudioRecorder(private val context: Context) {
             bookmarkJob = null
             val bmEnc = bookmarkEncoder
             val bmFile = bookmarkFile
-            val bmDone = bookmarkCompletion
+            val bmDone = bookmarkCompletion.getAndSet(null)
             bookmarkEncoder = null
-            bookmarkCompletion = null
             try { bmEnc?.stop() } catch (_: Exception) {}
             bmFile?.let { enqueueIfValid(it) }
             bookmarkFile = null
@@ -668,8 +682,7 @@ class ChunkedAudioRecorder(private val context: Context) {
      */
     private fun handleBookmarkFatal(reason: String) {
         Log.e(TAG, "Bookmark 編碼器失效（主錄音不受影響）: $reason")
-        val done = bookmarkCompletion
-        bookmarkCompletion = null
+        val done = bookmarkCompletion.getAndSet(null)
         scope.launch {
             rotateMutex.withLock {
                 val enc = bookmarkEncoder

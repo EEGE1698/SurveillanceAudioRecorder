@@ -66,7 +66,9 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         }
 
         // 正在寫入中的檔案絕不上傳（ADTS 尚未寫完）
-        if (file.absolutePath in settings.activeRecordingPaths) {
+        // 讀帳本（唯一事實來源）。舊的 settings 欄位只在輪替時刷新，會把已關檔的檔案
+        // 誤判為錄製中而一路 retry 到上限放棄，最後被標成「已備份」——雲端其實沒有。
+        if (file.absolutePath in RecordingLedger.recordingPaths(applicationContext)) {
             Log.i(TAG, "檔案錄製中，稍後再傳：${file.name}")
             return Result.retry()
         }

@@ -164,13 +164,27 @@ object RecordingLedger {
      *  3. 遷移 v12 的 pendingPublishPaths：升級後那些發布失敗的檔案
      *     既不在帳本裡（不受保護、不會被重試），也只剩暫存區這一份
      */
-    fun reconcileOnStartup(context: Context) = mutate(context, durable = true) { map ->
+    /**
+     * 程序啟動時調解。回傳「上次錄到一半被終止」的孤兒檔路徑。
+     *
+     * 第十五輪修正：第十四輪只把殘留的 recording 清成 false，
+     * 但這些檔從未走過 markClosed——publishPending／backupPending／published 全為 false，
+     * 於是既不會被發布、不會被備份、也不在保護名單內，最後被保留政策按天數刪掉。
+     * 而它們正是「錄到一半被系統殺掉」的那一段，也就是本 App 的突然中斷保護
+     * 最該保住的資料。呼叫端必須把回傳的路徑送回 PublishQueue 走正常收尾。
+     *
+     * 只會在新程序啟動（Application.onCreate）時執行，當下必定沒有存活的編碼器，
+     * 不會誤判正在錄的檔案。
+     */
+    fun reconcileOnStartup(context: Context): List<String> {
+        val orphans = mutableListOf<String>()
+        mutate(context, durable = true) { map ->
         var fixed = 0
         val iter = map.entries.iterator()
         while (iter.hasNext()) {
             val e = iter.next()
             if (!File(e.key).exists()) { iter.remove(); continue }
-            if (e.value.recording) { e.setValue(e.value.copy(recording = false)); fixed++ }
+            if (e.value.recording) { e.setValue(e.value.copy(recording = false)); orphans.add(e.key); fixed++ }
         }
         if (fixed > 0) Log.w(TAG, "調解 $fixed 筆殘留的錄製中標記（上次非正常結束）")
 
@@ -188,6 +202,8 @@ object RecordingLedger {
             settings.pendingPublishPaths = emptySet()
             Log.i(TAG, "遷移 v12 待發布檔 $migrated 筆")
         }
+        }
+        return orphans
     }
 
     /** 只清自己這個 session 的 recording 旗標，不碰其他 session。 */

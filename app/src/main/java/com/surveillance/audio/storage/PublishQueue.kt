@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.surveillance.audio.Compat
 import com.surveillance.audio.SettingsManager
+import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.upload.AudioUploadWorker
 import java.io.File
 import java.util.Collections
@@ -42,6 +43,40 @@ object PublishQueue {
             try { processClosed(app, file) }
             catch (e: Exception) { Log.e(TAG, "收尾處理失敗: ${file.name}", e) }
             finally { queued.remove(path) }
+        }
+    }
+
+    /**
+     * 分段輪替用：在本執行緒上「先停舊編碼器、再走關檔收尾」。
+     *
+     * 第十五輪補充：第十四輪把發布複製移出了錄音執行緒，但輪替時
+     * 舊編碼器的 stop() 仍在錄音執行緒上同步執行——送 EOS 最多嘗試 5 次、
+     * 排空最多等 10 次，各 100ms，最壞約 1.5 秒；健康時也要數十毫秒。
+     * AudioRecord 的緩衝在 48kHz 單聲道只撐約 80ms，舊機更緊，
+     * 與第十四輪修的是同一類問題，只是時間短一些。
+     *
+     * 輪替時新舊編碼器已在 rotateMutex 內完成交換，錄音迴圈之後只會寫新的，
+     * 舊編碼器不再有人餵資料，交給本執行緒停止是安全的（codecLock 亦會保護）。
+     * 帳本的 recording 旗標要等 processClosed() 的 markClosed 才清掉，
+     * 而那發生在 stop() 之後——「先關檔、才宣告可用」的順序原則依然成立。
+     */
+    fun submitStopThenClose(context: Context, encoder: AacAudioEncoder, file: File) {
+        val app = context.applicationContext
+        val path = file.absolutePath
+        if (!queued.add(path)) {
+            // 理論上不會發生；保險起見仍要停掉編碼器，避免洩漏 codec 與檔案串流
+            executor.execute { try { encoder.stop() } catch (_: Exception) {} }
+            return
+        }
+        executor.execute {
+            try {
+                try { encoder.stop() } catch (e: Exception) { Log.e(TAG, "舊編碼器停止異常: ${file.name}", e) }
+                processClosed(app, file)
+            } catch (e: Exception) {
+                Log.e(TAG, "收尾處理失敗: ${file.name}", e)
+            } finally {
+                queued.remove(path)
+            }
         }
     }
 

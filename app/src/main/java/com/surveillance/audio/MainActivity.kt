@@ -57,8 +57,6 @@ class MainActivity : AppCompatActivity() {
                         isRecording = false; isPaused = false; updateUIState()
                     }
                     "bookmark" -> {
-                        val path = intent.getStringExtra("extra")
-                        val name = path?.substringAfterLast('/') ?: ""
                         Toast.makeText(this@MainActivity, "開始擷取重點（前 3 分＋後 7 分），完成後會通知", Toast.LENGTH_LONG).show()
                     }
                     "bookmark_completed" -> {
@@ -155,7 +153,8 @@ class MainActivity : AppCompatActivity() {
         val dir = getExternalFilesDir("recordings") ?: return
         val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
         // 排除錄音器正在寫入的檔案：其 ADTS 尚未寫完，上傳會在雲端留下損毀備份
-        val active = settingsManager.activeRecordingPaths
+        // 讀帳本而非 settings.activeRecordingPaths：後者只在輪替時刷新，會殘留已關檔的檔案
+        val active = com.surveillance.audio.storage.RecordingLedger.recordingPaths(this)
         val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
         ready.forEach { AudioUploadWorker.enqueue(this, it) }
         val skipped = all.size - ready.size

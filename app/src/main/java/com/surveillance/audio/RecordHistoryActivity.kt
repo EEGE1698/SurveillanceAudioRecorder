@@ -144,7 +144,7 @@ class RecordHistoryActivity : AppCompatActivity() {
     private fun syncAllPending() {
         val dir = getExternalFilesDir("recordings") ?: return
         val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray<File>()
-        val active = SettingsManager(this).activeRecordingPaths
+        val active = RecordingLedger.recordingPaths(this)
         val ready = all.filter { it.absolutePath !in active && it.length() > 0 }
         ready.forEach { AudioUploadWorker.enqueue(this, it) }
         Toast.makeText(this,
