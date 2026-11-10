@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/dark_bg">
 <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
-<TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="錄音紀錄" android:textSize="24sp" android:textStyle="bold" android:textColor="@color/white" android:padding="16dp"/>
+<com.google.android.material.appbar.MaterialToolbar android:id="@+id/toolbar" android:layout_width="match_parent" android:layout_height="?attr/actionBarSize" android:background="@color/card_bg" android:title="錄音紀錄" app:titleTextColor="@color/white" app:navigationIcon="@drawable/ic_arrow_back" app:navigationContentDescription="返回"/>
 <TextView android:id="@+id/tvLocation" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="存放位置：載入中..." android:textSize="12sp" android:textColor="@color/teal_200" android:paddingHorizontal="16dp" android:paddingBottom="8dp" android:maxLines="2"/>
 <androidx.recyclerview.widget.RecyclerView android:id="@+id/recyclerView" android:layout_width="match_parent" android:layout_height="match_parent" android:paddingHorizontal="16dp" android:clipToPadding="false"/>
 </LinearLayout>

@@ -158,6 +158,38 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
         }
     } catch (e: Exception) { Log.e(TAG, "刪除失敗: ${entry.name}", e); false }
 
+    override fun rename(entry: RecordingEntry, newBaseName: String): RecordingEntry? {
+        val target = sanitizeAacName(newBaseName) ?: return null
+        if (target == entry.name) return entry
+        return try {
+            when {
+                // MediaStore：直接改 DISPLAY_NAME。若系統為避免碰撞自行加序號，
+                // 清單重載時會以真實名稱校正，這裡回傳預期名即可代表成功。
+                entry.uri != null -> {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, target)
+                    }
+                    if (context.contentResolver.update(entry.uri, values, null, null) > 0)
+                        entry.copy(name = target) else null
+                }
+                // 舊版直寫路徑：更名實體檔，並通知 MediaScanner 移除舊索引、建立新索引
+                entry.file != null -> {
+                    val src = entry.file
+                    val dst = File(src.parentFile, target)
+                    if (dst.exists()) return null
+                    if (!src.renameTo(dst)) return null
+                    try {
+                        MediaScannerConnection.scanFile(context,
+                            arrayOf(src.absolutePath, dst.absolutePath), arrayOf(MIME, MIME), null)
+                    } catch (e: Exception) { Log.w(TAG, "MediaScanner 通知失敗", e) }
+                    entry.copy(name = dst.name, file = dst, sizeBytes = dst.length(),
+                        lastModified = dst.lastModified())
+                }
+                else -> null
+            }
+        } catch (e: Exception) { Log.e(TAG, "更名失敗: ${entry.name}", e); null }
+    }
+
     /** 使用者看得到的位置，保留政策不得自動刪除。 */
     override val userManaged: Boolean = true
 }

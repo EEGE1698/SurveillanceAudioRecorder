@@ -30,6 +30,17 @@ class AppPrivateStore(private val context: Context) : RecordingStore {
 
     override fun delete(entry: RecordingEntry): Boolean = entry.file?.delete() ?: false
 
+    override fun rename(entry: RecordingEntry, newBaseName: String): RecordingEntry? {
+        val src = entry.file ?: return null
+        if (!src.exists()) return null
+        val target = sanitizeAacName(newBaseName) ?: return null
+        val dst = File(src.parentFile, target)
+        if (dst.name == src.name) return entry          // 沒有變更
+        if (dst.exists()) return null                   // 同名碰撞
+        if (!src.renameTo(dst)) return null
+        return RecordingEntry(dst.name, dst.length(), dst.lastModified(), file = dst)
+    }
+
     /** App 私有區由本程式管理，保留政策可作用。 */
     override val userManaged: Boolean = false
 }

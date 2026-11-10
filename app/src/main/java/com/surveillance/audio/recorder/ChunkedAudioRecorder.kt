@@ -11,6 +11,7 @@ import android.util.Log
 import com.surveillance.audio.AudioRouteManager
 import com.surveillance.audio.CircularPcmBuffer
 import com.surveillance.audio.Compat
+import com.surveillance.audio.RecordingStats
 import com.surveillance.audio.storage.AppPrivateStore
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.storage.PendingPublisher
@@ -98,6 +99,23 @@ class ChunkedAudioRecorder(private val context: Context) {
     private var backoffMs = 1000L
     private var readErrorCount = 0
 
+    // 本 session 啟動時固定的音訊參數快照。
+    // 若直接讀 settings，使用者錄音中途改採樣率／聲道／位元率，
+    // 下一次分段會用新參數建 encoder，但 AudioRecord 仍是舊參數 → 之後整段全毀。
+    // 一律用啟動當下的快照，設定變更只在下次「重新開始」才生效。
+    private var sessSampleRate = 44100
+    private var sessMono = true
+    private var sessBitrate = 128000
+    private val sessChannels get() = if (sessMono) 1 else 2
+    private val sessBytesPerSample get() = sessChannels * 2
+
+    /** 目前分段的檔名前綴：一般為 REC，通話期間切為 CALL（獨立音檔）。 */
+    @Volatile private var segmentTag = "REC"
+    @Volatile private var inCall = false
+    /** 通話中連續低電平累計毫秒，用於判斷系統是否已把麥克風靜音。 */
+    private var callLowLevelMs = 0L
+    private var callSilenceWarned = false
+
     enum class State { IDLE, RECORDING, PAUSED }
     @Volatile var currentState = State.IDLE
         private set
@@ -118,6 +136,13 @@ class ChunkedAudioRecorder(private val context: Context) {
     fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null) {
         if (isRunning.getAndSet(true)) return
         val myGen = generation.get()
+        // 參數快照：整個 session 固定，錄音中途改設定不影響本次
+        sessSampleRate = settings.sampleRate
+        sessMono = settings.isMono
+        sessBitrate = settings.bitrate
+        segmentTag = "REC"; inCall = false; callLowLevelMs = 0L; callSilenceWarned = false
+        RecordingStats.reset(sessSampleRate)
+        RecordingStats.active = true
         isPaused = false
         cleanedUp.set(false)
         bookmarkBusy.set(false)
@@ -142,9 +167,9 @@ class ChunkedAudioRecorder(private val context: Context) {
         commands = cmdChannel
         scope.launch { for (cmd in cmdChannel) rotateMutex.withLock { applyCommand(cmd) } }
 
-        val channels = if (settings.isMono) 1 else 2
-        val bytesPerSample = channels * 2
-        val maxBookmarkBytes = settings.sampleRate * bytesPerSample * PRE_ROLL_SECONDS
+        val channels = sessChannels
+        val bytesPerSample = sessBytesPerSample
+        val maxBookmarkBytes = sessSampleRate * bytesPerSample * PRE_ROLL_SECONDS
         bookmarkBuffer = CircularPcmBuffer(maxBookmarkBytes)
 
         recordJob = scope.launch {
@@ -156,7 +181,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                     return@launch
                 }
                 initAudioRecord(routeManager?.getCurrentSource())
-                val sampleRate = settings.sampleRate
+                val sampleRate = sessSampleRate
                 val minBufferSize = requireMinBufferSize()
 
                 audioRecord?.startRecording()
@@ -237,6 +262,27 @@ class ChunkedAudioRecorder(private val context: Context) {
                     // 原子地讀到與內容完全對應的樣本數，不會錯位。
                     bookmarkBuffer.write(buffer, read) { totalSamples += samplesInRead }
 
+                    // —— 錄音體感：更新即時統計（供主畫面與通知讀取）——
+                    val peak = peakLevel(buffer, read)
+                    RecordingStats.level = peak
+                    RecordingStats.recordedSamples = totalSamples
+                    RecordingStats.segment = chunkIndex
+                    // 通話中靜音偵測：一般（非系統預載）App 在通話中麥克風常被系統靜音
+                    // （讀到接近零）。連續數秒低於門檻即提醒，避免使用者以為有錄到卻一片空白。
+                    if (inCall) {
+                        val frameMs = samplesInRead * 1000L / sessSampleRate
+                        if (peak < SILENCE_PEAK) {
+                            callLowLevelMs += frameMs
+                            if (!callSilenceWarned && callLowLevelMs >= SILENCE_WARN_MS) {
+                                callSilenceWarned = true
+                                RecordingStats.silenced = true
+                                broadcastCallSilenced()
+                            }
+                        } else {
+                            callLowLevelMs = 0L
+                        }
+                    }
+
                     if (shouldRotate.compareAndSet(true, false) && !isPaused) {
                         rotateMutex.withLock { rotateEncoderInternal() }
                         segmentStart = android.os.SystemClock.elapsedRealtime()
@@ -260,19 +306,19 @@ class ChunkedAudioRecorder(private val context: Context) {
      * 會直接拋 NegativeArraySizeException 崩潰。
      */
     private fun requireMinBufferSize(): Int {
-        val channelConfig = if (settings.isMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
-        val size = AudioRecord.getMinBufferSize(settings.sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+        val channelConfig = if (sessMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val size = AudioRecord.getMinBufferSize(sessSampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
         if (size == AudioRecord.ERROR || size == AudioRecord.ERROR_BAD_VALUE || size <= 0) {
             throw IllegalStateException(
-                "裝置不支援此錄音設定（${settings.sampleRate}Hz / ${if (settings.isMono) "單" else "雙"}聲道），請到設定調整採樣率"
+                "裝置不支援此錄音設定（${sessSampleRate}Hz / ${if (sessMono) "單" else "雙"}聲道），請到設定調整採樣率"
             )
         }
         return size
     }
 
     private fun initAudioRecord(source: AudioRouteManager.AudioSource?) {
-        val sampleRate = settings.sampleRate
-        val channelConfig = if (settings.isMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val sampleRate = sessSampleRate
+        val channelConfig = if (sessMono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
         val minBufferSize = requireMinBufferSize()
         val record = try {
             AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelConfig,
@@ -344,12 +390,37 @@ class ChunkedAudioRecorder(private val context: Context) {
         commands?.trySend(Cmd.RESUME)
     }
 
-    private enum class Cmd { PAUSE, RESUME }
+    private enum class Cmd { PAUSE, RESUME, CALL_BEGIN, CALL_END }
+
+    /**
+     * 通話開始／結束。與 pause/resume 走同一命令通道，
+     * 確保「切換檔名前綴 + 分段輪替」在 rotateMutex 內原子完成，
+     * 不與錄音迴圈的分段輪替或暫停互相插隊。
+     */
+    fun onCallBegin() { if (isRunning.get()) commands?.trySend(Cmd.CALL_BEGIN) }
+    fun onCallEnd() { if (isRunning.get()) commands?.trySend(Cmd.CALL_END) }
 
     /** 呼叫端必須持有 rotateMutex。 */
     private suspend fun applyCommand(cmd: Cmd) {
         if (!isRunning.get()) return
         when (cmd) {
+            Cmd.CALL_BEGIN -> {
+                if (inCall) return
+                inCall = true; RecordingStats.inCall = true
+                callLowLevelMs = 0L; callSilenceWarned = false; RecordingStats.silenced = false
+                // 通話段獨立成檔（CALL_ 前綴）。暫停中則只改前綴，恢復時才開新檔。
+                segmentTag = "CALL"
+                if (!isPaused) rotateEncoderInternal()
+                Log.i(TAG, "通話開始：環境錄音切為獨立分段 (CALL)")
+            }
+            Cmd.CALL_END -> {
+                if (!inCall) return
+                inCall = false; RecordingStats.inCall = false
+                callLowLevelMs = 0L; callSilenceWarned = false; RecordingStats.silenced = false
+                segmentTag = "REC"
+                if (!isPaused) rotateEncoderInternal()
+                Log.i(TAG, "通話結束：環境錄音恢復一般分段 (REC)")
+            }
             Cmd.PAUSE -> {
                 if (isPaused) return
                 isPaused = true
@@ -402,20 +473,20 @@ class ChunkedAudioRecorder(private val context: Context) {
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val file = File(dir, "BOOKMARK_${timestamp}_${sessionTag}.aac")
-        val channels = if (settings.isMono) 1 else 2
-        val bytesPerSample = channels * 2
+        val channels = sessChannels
+        val bytesPerSample = sessBytesPerSample
 
         scope.launch {
             var ok = false
             var encoder: AacAudioEncoder? = null
             try {
-                encoder = AacAudioEncoder(settings.sampleRate, settings.bitrate, settings.isMono, file,
+                encoder = AacAudioEncoder(sessSampleRate, sessBitrate, sessMono, file,
                     onFatal = { reason -> handleBookmarkFatal(reason) })
                 encoder.start()
                 val enc = encoder
 
                 var encodedSamples = 0L
-                fun ptsUs() = encodedSamples * 1_000_000L / settings.sampleRate
+                fun ptsUs() = encodedSamples * 1_000_000L / sessSampleRate
 
                 // 第一段：pre-roll 快照。鎖內只複製，編碼在鎖外。
                 val snap = bookmarkBuffer.snapshot()
@@ -529,11 +600,11 @@ class ChunkedAudioRecorder(private val context: Context) {
         // 產生一個暫停期間完全沒有資料、卻仍被排入上傳的空檔。
         if (!isRunning.get() || (isPaused && !allowWhilePaused)) return
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val newFile = File(dir, "REC_${timestamp}_${sessionTag}_${chunkIndex}.aac")
+        val newFile = File(dir, "${segmentTag}_${timestamp}_${sessionTag}_${chunkIndex}.aac")
         val newEncoder = AacAudioEncoder(
-            sampleRate = settings.sampleRate,
-            bitrate = settings.bitrate,
-            isMono = settings.isMono,
+            sampleRate = sessSampleRate,
+            bitrate = sessBitrate,
+            isMono = sessMono,
             outputFile = newFile,
             onAacFrameReady = { frame -> try { streamingServer?.broadcast(frame) } catch (_: Exception) {} },
             onFatal = { reason -> handleFatal(reason) }
@@ -559,6 +630,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         lastFile = newFile
         currentEncoderStartSamples = totalSamples
         chunkIndex++
+        RecordingStats.segment = chunkIndex
 
         // 順序很重要：必須等舊 encoder 完全停止（檔案已 flush 並關閉）
         // 才把舊檔從「錄製中」清單移除。若先移除，UI 會在 MediaCodec
@@ -633,6 +705,9 @@ class ChunkedAudioRecorder(private val context: Context) {
             // 導致剛產生的錄音檔被保留政策刪除。
             try { RecordingLedger.clearSessionRecordingFlags(context, sessionTag) } catch (_: Exception) {}
         } finally {
+            RecordingStats.active = false
+            RecordingStats.inCall = false
+            RecordingStats.level = 0f
             scope.cancel()
             Log.d(TAG, "資源釋放完成")
         }
@@ -705,6 +780,31 @@ class ChunkedAudioRecorder(private val context: Context) {
         })
     }
 
+    private fun broadcastCallSilenced() {
+        context.sendBroadcast(Intent("com.surveillance.audio.CALL_SILENCED").apply {
+            setPackage(context.packageName)
+        })
+    }
+
+    /**
+     * 取這批 PCM 的峰值振幅（0f~1f）。16-bit 小端序，以固定間隔抽樣降低成本。
+     * 僅供「體感音量」與通話靜音判斷，不需逐一樣本精算。
+     */
+    private fun peakLevel(buf: ByteArray, len: Int): Float {
+        var peak = 0
+        var i = 0
+        val step = 2 * SAMPLE_STRIDE
+        while (i + 1 < len) {
+            val lo = buf[i].toInt() and 0xff
+            val hi = buf[i + 1].toInt()       // 高位元組已帶符號，直接組出帶符號 16-bit
+            val s = (hi shl 8) or lo
+            val a = if (s < 0) -s else s
+            if (a > peak) peak = a
+            i += step
+        }
+        return (peak / 32768f).coerceIn(0f, 1f)
+    }
+
     companion object {
         private const val TAG = "ChunkedAudioRecorder"
         private const val PRE_ROLL_SECONDS = 180   // 前 3 分鐘
@@ -716,5 +816,11 @@ class ChunkedAudioRecorder(private val context: Context) {
         private const val HANDOFF_THRESHOLD_BYTES = 16 * 1024
         private const val MAX_READ_ERRORS = 50
         private const val READ_ERROR_BACKOFF_MS = 50L
+        /** 音量抽樣間隔（每 N 個樣本取一個算峰值）。 */
+        private const val SAMPLE_STRIDE = 16
+        /** 低於此峰值（約 -40 dBFS）視為近乎無聲。 */
+        private const val SILENCE_PEAK = 0.01f
+        /** 通話中連續低電平超過此毫秒數即判定被靜音。 */
+        private const val SILENCE_WARN_MS = 3000L
     }
 }

@@ -24,6 +24,14 @@ class RecordHistoryActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_history)
+        // 獨立式工具列：直接掛返回鍵與重新整理，不經 ActionBar（本主題為 NoActionBar，
+        // 舊版因此既沒有返回鍵、menu 也不顯示）。
+        val toolbar = findViewById<com.google.android.material.appbar.MaterialToolbar>(R.id.toolbar)
+        toolbar.setNavigationOnClickListener { finish() }
+        toolbar.inflateMenu(R.menu.menu_history)
+        toolbar.setOnMenuItemClickListener {
+            if (it.itemId == R.id.action_refresh) { loadRecordings(); true } else false
+        }
         recyclerView = findViewById(R.id.recyclerView)
         fabSync = findViewById(R.id.fabSync)
         tvLocation = findViewById(R.id.tvLocation)
@@ -32,7 +40,8 @@ class RecordHistoryActivity : AppCompatActivity() {
             onPlay = { playEntry(it) },
             onShare = { shareEntry(it) },
             onUpload = { uploadEntry(it) },
-            onDelete = { deleteEntry(it) }
+            onDelete = { deleteEntry(it) },
+            onRename = { renameEntry(it) }
         )
         recyclerView.adapter = adapter
         fabSync.setOnClickListener { syncAllPending() }
@@ -40,16 +49,6 @@ class RecordHistoryActivity : AppCompatActivity() {
     }
 
     override fun onResume() { super.onResume(); loadRecordings() }
-
-    override fun onCreateOptionsMenu(menu: android.view.Menu?): Boolean {
-        menuInflater.inflate(R.menu.menu_history, menu)
-        return true
-    }
-
-    override fun onOptionsItemSelected(item: android.view.MenuItem): Boolean {
-        return if (item.itemId == R.id.action_refresh) { loadRecordings(); true }
-        else super.onOptionsItemSelected(item)
-    }
 
     /**
      * 從使用者選定的儲存位置讀取清單（可能是 MediaStore 或 SAF，
@@ -138,6 +137,62 @@ class RecordHistoryActivity : AppCompatActivity() {
         }
         AudioUploadWorker.enqueue(this, f)
         Toast.makeText(this, "已排入上傳: ${entry.name}", Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * 列表內更名。
+     *
+     * 守門：錄製中、或流程未走完（待發布／備份中）的檔案不給改——
+     * 中途改名會讓發布佇列與備份 Worker 指向的舊檔名失效，造成孤兒或假成功。
+     * 這類檔案請等它完成（列表會自動刷新）再改。
+     */
+    private fun renameEntry(entry: RecordingEntry) {
+        if (entry.name.contains("（待發布）")) {
+            Toast.makeText(this, "此檔尚在發布中，完成後才能改名", Toast.LENGTH_SHORT).show()
+            return
+        }
+        entry.file?.let { f ->
+            val path = f.absolutePath
+            if (path in RecordingLedger.recordingPaths(this)) {
+                Toast.makeText(this, "此檔錄製中，請先停止或等待分段結束", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val led = RecordingLedger.entry(this, path)
+            if (led != null && (led.publishPending || led.backupPending)) {
+                Toast.makeText(this, "此檔發布／備份尚未完成，請稍後再改名", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+
+        val input = android.widget.EditText(this).apply {
+            setText(entry.name.removeSuffix(".aac"))
+            setSelection(text.length)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("重新命名")
+            .setMessage("輸入新檔名（會自動保留 .aac）")
+            .setView(input)
+            .setPositiveButton("確定") { _, _ ->
+                val newName = input.text?.toString().orEmpty()
+                Thread {
+                    val store = StoreFactory.create(this)
+                    val result = store.rename(entry, newName)
+                    // 檔案式（App 私有目錄）：帳本鍵一併搬移，保留政策／備份狀態不致錯亂
+                    if (result?.file != null && entry.file != null) {
+                        RecordingLedger.rename(this, entry.file!!.absolutePath, result.file!!.absolutePath)
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        Toast.makeText(this,
+                            if (result != null) "已更名為 ${result.name}"
+                            else "更名失敗（名稱重複、含非法字元，或此儲存位置不支援）",
+                            Toast.LENGTH_SHORT).show()
+                        loadRecordings()
+                    }
+                }.start()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     /** 把暫存區尚未備份的檔案排入雲端備份。 */

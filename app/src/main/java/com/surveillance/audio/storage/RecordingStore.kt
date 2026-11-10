@@ -39,6 +39,13 @@ interface RecordingStore {
 
     fun delete(entry: RecordingEntry): Boolean
 
+    /**
+     * 更名。newBaseName 為使用者輸入的新名稱（可含或不含副檔名）。
+     * 回傳更名後的 entry；失敗（名稱非法、重複、或此位置不支援）回 null。
+     * 一律保留 .aac 副檔名。
+     */
+    fun rename(entry: RecordingEntry, newBaseName: String): RecordingEntry?
+
     /** 總佔用位元組數。 */
     fun totalBytes(): Long = list().sumOf { it.sizeBytes }
 
@@ -67,4 +74,20 @@ data class RecordingEntry(
         )
 
     val sizeMb: Double get() = sizeBytes / (1024.0 * 1024.0)
+}
+
+/**
+ * 清洗使用者輸入的檔名並補上 .aac。
+ * 拒絕空字串、路徑分隔字元、換行與過長名稱（避免路徑穿越與檔案系統問題）。
+ * 回傳含 .aac 的安全檔名，非法則回 null。
+ */
+fun sanitizeAacName(raw: String): String? {
+    val t = raw.trim()
+    if (t.isEmpty()) return null
+    val base = if (t.endsWith(".aac", ignoreCase = true)) t.dropLast(4) else t
+    if (base.isBlank() || base.length > 120) return null
+    // 檔名不得含路徑分隔與控制字元；冒號、問號等在部分檔案系統也不合法
+    val illegal = charArrayOf('/', '\\', '\n', '\r', '\u0000', ':', '*', '?', '"', '<', '>', '|')
+    if (base.any { it in illegal }) return null
+    return "$base.aac"
 }

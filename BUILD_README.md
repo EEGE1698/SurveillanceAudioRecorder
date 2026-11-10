@@ -933,3 +933,75 @@ STOP 在那之間進來會被隨後的 `set(false)` 吃掉。
   仍建議手動把 App 加入「自啟／後台常駐」白名單。
 - **藍牙 SCO**：不同廠牌行為差異大，建議實機測試切換與斷線降級。
 - **即時串流**：`http://手機IP:<埠>/live.aac?token=<token>` 僅限同一區網；離開 WiFi 無法連。
+
+---
+
+## 第十六輪：UI／體感／改名／通話，與規格複查
+
+本輪針對四項使用回饋，並複查 BUG 與規格落差。
+
+### 1. 錄音紀錄列表補回返回鍵
+主題為 `NoActionBar`，列表頁只有一個純文字標題，既無返回鍵、menu 也不顯示。
+→ `activity_history.xml` 改用 `MaterialToolbar`（與設定頁同模式），
+`RecordHistoryActivity` 以**獨立式工具列**掛返回（`setNavigationOnClickListener { finish() }`）
+與重新整理（`inflateMenu`＋`setOnMenuItemClickListener`），不經 ActionBar。
+
+### 2. 錄音體感：即時時間／分段／音量
+新增 `RecordingStats`（行程內共享的 `@Volatile` 統計，非廣播，避免每秒數十次 IPC）。
+- 錄音迴圈每批更新：已錄樣本數（＝真實時間，暫停不前進）、分段序號、峰值音量。
+- 主畫面狀態卡新增一行「錄音中　00:12:34　第 3 段」＋音量進度條，
+  由 400ms 的 UI ticker 讀 `RecordingStats` 重繪（僅前景、`onPause` 停）。
+- 前台通知改用系統內建計時器（`setUsesChronometer`＋`setWhen`），即時走秒不需每秒喚醒；
+  內容文字如實顯示「第 N 段」與串流是否開啟（修掉下列第 5 項）。
+
+### 3. 列表內重新命名
+`RecordingStore` 新增 `rename()`，三種位置各自實作：
+- App 私有目錄：`File.renameTo`，並同步搬移帳本鍵（`RecordingLedger.rename`），
+  保留政策／備份狀態跟著新路徑走。
+- 音樂資料夾：API 29+ 改 `MediaStore.DISPLAY_NAME`；舊版更名實體檔並通知 MediaScanner。
+- 自訂資料夾（SAF）：`DocumentFile.renameTo`；部分雲端供應者會拒絕，如實回報失敗不假成功。
+名稱統一清洗（保留 `.aac`、擋路徑分隔與非法字元、擋同名碰撞）。
+守門：錄製中、或流程未走完（待發布／備份中）的檔案不給改，避免佇列指向舊檔名變孤兒。
+列表長按叫出選單（重新命名／刪除），沿用原本未使用的 `menu_record_item`。
+
+### 4. 通話：環境錄音獨立成檔且不中斷（平台可行範圍）
+**查證 Android 官方文件後的事實**（`developer.android.com/media/platform/sharing-audio-input`
+與 `source.android.com/docs/core/audio/concurrent`）：
+- 一般使用者安裝的 App 在 **Android 10+ 無法擷取通話線路音訊**
+  （`VOICE_CALL`/`VOICE_DOWNLINK`/`VOICE_UPLINK` 需系統級 `CAPTURE_AUDIO_OUTPUT` 權限；
+  Google Play 自 2022-05 亦封鎖無障礙服務的變通做法）。
+- 通話期間「兩個一般 App 不能同時擷取」，且 App 的 MIC 擷取**常被系統靜音**，
+  只有系統預載 App 與無障礙服務能在通話中擷取。
+- 因此「單獨錄下通話對方的聲音」「切到另一支麥克風讓環境錄音完全不受影響」
+  對側載 App **在新版 Android 上辦不到**——這是平台限制，不是程式沒寫。
+
+在可行範圍內實作：
+- 通話一開始，環境錄音 session **不中斷**，但切成獨立的 `CALL_` 分段（符合「另一個音檔」）。
+- 以命令佇列原子完成「切前綴＋分段輪替」，與暫停／輪替不互相插隊。
+- **靜音偵測**：通話中連續低電平超過門檻即如實提醒
+  （`CALL_SILENCED` → 主畫面 Toast 與體感列警示），不讓使用者誤以為有錄到。
+- 通話結束恢復一般 `REC_` 分段。
+- 舊版 Android（含 4.4）通話中 MIC 多半仍可收到擴音的聲音，故在舊機上體驗較好。
+
+### 規格複查同時修掉的問題
+1. **錄音中改採樣率／聲道／位元率會毀掉下一段**：舊碼在輪替時即時讀 `settings`，
+   AudioRecord 卻還是舊參數。→ `start()` 當下**快照**三個參數，整個 session 固定，
+   設定變更改到「下次重新開始」才生效（資料正確性優先）。
+2. **通知永遠寫「串流運作中」**：改為依 `streamingServer != null` 如實顯示。
+3. **被系統終止後自動恢復會丟失藍牙／有線音源**：持久化上次音源，恢復時沿用。
+4. **`getExternalFilesDir` 回 null 直接判致命**：改退回 `filesDir`（與 `AppPrivateStore` 保底一致），
+   至少保住最基本錄音。
+
+### 仍存在、已如實告知（本輪未改，風險可控或屬平台限制）
+- 雲端備份預設開啟但未選資料夾時會靜默略過（SAF 路徑）；可於設定選資料夾。
+- `BLUETOOTH_SCAN` 已宣告但未於執行期請求；`allowBackup=true`；無 `QUICKBOOT_POWERON`。
+- Android 14 開機自啟可能在 `startForeground()` 階段被拒，`BootReceiver` 無法攔截。
+- 備份 `MAX_ATTEMPTS=8`，供應者長期中斷後會放棄（避免無限喚醒耗電）。
+- `paddingHorizontal`／`layout_marginVertical` 在 API 19~25 無效（純外觀）。
+- 起始錄音時剛好在通話中（罕見）首段可能未標記為 CALL。
+
+### 本輪驗證
+以 kotlinc 1.9.20＋android.jar(API34)＋發行版內附真實 `kotlinx-coroutines-core-jvm.jar`
+＋手寫 androidx/material/work/NanoHTTPD 樁＋由 `res/` 產生的 `R.kt` 編譯：
+**29 個原始檔、零錯誤、197 個 class**。XML 全部合法、新版面 id 齊備、
+API 19 守衛與鎖順序複查通過。（本環境仍無法連 Google/Maven/Gradle，無法打包 APK，交付原始碼。）

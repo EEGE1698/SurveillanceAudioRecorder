@@ -38,6 +38,8 @@ class AudioRecorderService : Service() {
     private var receiversRegistered = false
     private var telephonyManager: TelephonyManager? = null
     private var telephonyCallback: Any? = null
+    /** 上一個通話狀態，用於偵測真正的狀態轉換（避免重複觸發）。 */
+    @Volatile private var lastCallState = TelephonyManager.CALL_STATE_IDLE
 
     /**
      * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
@@ -72,6 +74,11 @@ class AudioRecorderService : Service() {
                     Log.w(TAG, "中斷廣播：切斷分段")
                     if (isRecording.get()) chunkedRecorder.forceRotateChunk()
                 }
+                "com.surveillance.audio.CALL_SILENCED" -> {
+                    // 錄音器偵測到通話中麥克風被系統靜音：如實回報，不讓使用者誤以為有錄到
+                    Log.w(TAG, "通話中環境錄音疑似被系統靜音")
+                    broadcastStatus("call_silenced", "通話中系統已靜音麥克風，這段環境錄音可能是空白")
+                }
                 "com.surveillance.audio.FATAL_ERROR" -> {
                     val msg = intent.getStringExtra("message") ?: "未知錯誤"
                     Log.e(TAG, "致命錯誤: $msg")
@@ -101,6 +108,7 @@ class AudioRecorderService : Service() {
         val appFilter = IntentFilter().apply {
             addAction(ACTION_INTERRUPT)
             addAction("com.surveillance.audio.FATAL_ERROR")
+            addAction("com.surveillance.audio.CALL_SILENCED")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(systemReceiver, systemFilter, Context.RECEIVER_EXPORTED)
@@ -122,7 +130,11 @@ class AudioRecorderService : Service() {
             if (!isRecording.get()) {
                 if (wasRecordingPersisted()) {
                     Log.i(TAG, "服務曾在錄音中被系統終止，嘗試自動恢復")
-                    startRecording(null)
+                    // 帶上次的音源一併恢復，避免退回內建麥克風
+                    startRecording(Intent(this, AudioRecorderService::class.java).apply {
+                        action = ACTION_START
+                        putExtra(EXTRA_AUDIO_SOURCE, lastSourceOrdinal())
+                    })
                     // startRecording 失敗時自身會還原狀態並 stopSelf
                     if (!isRecording.get()) notifyRecoveryFailed()
                 } else {
@@ -157,6 +169,10 @@ class AudioRecorderService : Service() {
     private fun startRecording(intent: Intent?) {
         if (isRecording.getAndSet(true)) return
 
+        // 先歸零體感統計，使第一則通知顯示 00:00:00／第 1 段，而非上一輪的殘值。
+        // 錄音器 start() 內也會再 reset 一次（以實際取樣率），這裡只為首則通知乾淨。
+        RecordingStats.reset(SettingsManager(this).sampleRate)
+
         // 最優先：必須在 startForegroundService() 後 5 秒內進入前台，
         // 否則系統拋 ForegroundServiceDidNotStartInTimeException。
         // 任何提早 return 的路徑都必須排在這之後。
@@ -167,16 +183,18 @@ class AudioRecorderService : Service() {
             return
         }
 
-        val dir = getExternalFilesDir("recordings")
-        if (dir == null) {
-            Log.e(TAG, "無法取得錄音目錄")
-            broadcastStatus("fatal", "無法取得儲存目錄，請檢查儲存空間")
+        // getExternalFilesDir 偶爾回 null（外部儲存暫時卸載）。
+        // 不再直接判致命——退回 App 內部 filesDir，與 AppPrivateStore 的保底一致，
+        // 至少保住最基本的錄音能力。
+        val dir = (getExternalFilesDir("recordings") ?: java.io.File(filesDir, "recordings"))
+        if (!dir.exists() && !dir.mkdirs()) {
+            Log.e(TAG, "無法建立錄音目錄")
+            broadcastStatus("fatal", "無法建立儲存目錄，請檢查儲存空間")
             isRecording.set(false)
             Compat.stopForegroundCompat(this)
             stopSelf()
             return
         }
-        dir.mkdirs()
 
         wakeLock?.let { if (!it.isHeld) it.acquire(WAKELOCK_TIMEOUT_MS) }
         // 磁碟 I/O 不可在主執行緒做：遍歷數百個檔案讀 length()/lastModified() 並刪除，
@@ -209,6 +227,9 @@ class AudioRecorderService : Service() {
         val sources = AudioRouteManager.AudioSource.values()
         if (sourceOrdinal in sources.indices) {
             audioRouteManager.switchRoute(null, sources[sourceOrdinal])
+            // 記住本次音源：被系統終止後自動恢復時沿用，否則會退回內建麥克風、
+            // 丟失使用者原本選的藍牙／有線。
+            persistLastSource(sourceOrdinal)
         }
 
         // 路由斷線監聽：Android 12+ 的 setCommunicationDevice 不會發舊版 SCO 廣播，
@@ -264,13 +285,39 @@ class AudioRecorderService : Service() {
         }
     }
 
+    /**
+     * 通話狀態處理。
+     *
+     * 平台事實（已查證 Android 官方文件）：一般使用者安裝的 App
+     * 在 Android 10+ 無法取得通話對方／線路音訊（VOICE_CALL/VOICE_DOWNLINK
+     * 需系統級 CAPTURE_AUDIO_OUTPUT 權限），且通話期間 App 的 MIC 擷取
+     * 常被系統靜音。因此本 App 不「錄通話線路」，而是：
+     *  1. 通話一開始，把「環境錄音」切成獨立的 CALL_ 分段（符合「單獨另一個音檔」）
+     *  2. 通話期間環境錄音 session 不中斷（符合「原本環境錄音不掉線」）
+     *  3. 若系統把麥克風靜音，偵測到後如實提醒（見 CALL_SILENCED）
+     * 通話結束恢復一般 REC_ 分段。
+     *
+     * 只在狀態「真的改變」時動作，避免 RINGING→OFFHOOK 連續事件重複輪替。
+     */
     private fun handleCallState(state: Int) {
-        if (state == TelephonyManager.CALL_STATE_RINGING ||
-            state == TelephonyManager.CALL_STATE_OFFHOOK) {
-            if (isRecording.get()) {
-                Log.w(TAG, "偵測到通話，切斷目前分段")
-                chunkedRecorder.forceRotateChunk()
-            }
+        if (state == lastCallState) return
+        val prev = lastCallState
+        lastCallState = state
+        if (!isRecording.get()) return
+        val wasInCall = prev == TelephonyManager.CALL_STATE_RINGING ||
+            prev == TelephonyManager.CALL_STATE_OFFHOOK
+        val nowInCall = state == TelephonyManager.CALL_STATE_RINGING ||
+            state == TelephonyManager.CALL_STATE_OFFHOOK
+        if (nowInCall && !wasInCall) {
+            Log.w(TAG, "偵測到通話：環境錄音切為獨立分段（不中斷）")
+            chunkedRecorder.onCallBegin()
+            broadcastStatus("call_active")
+            updateNotification(paused = false)
+        } else if (!nowInCall && wasInCall) {
+            Log.i(TAG, "通話結束：環境錄音恢復一般分段")
+            chunkedRecorder.onCallEnd()
+            broadcastStatus(if (chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED) "paused" else "recording")
+            updateNotification(paused = chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED)
         }
     }
 
@@ -291,6 +338,13 @@ class AudioRecorderService : Service() {
 
     private fun wasRecordingPersisted(): Boolean =
         getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_WAS_RECORDING, false)
+
+    private fun persistLastSource(ordinal: Int) =
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_LAST_SOURCE, ordinal).commit()
+
+    private fun lastSourceOrdinal(): Int =
+        getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).getInt(KEY_LAST_SOURCE, -1)
 
     private fun persistRecordingState(active: Boolean) {
         getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
@@ -338,11 +392,13 @@ class AudioRecorderService : Service() {
 
     private fun pauseRecording() {
         if (!isRecording.get()) return
-        chunkedRecorder.pause(); markState(recording = true, paused = true); broadcastStatus("paused")
+        chunkedRecorder.pause(); markState(recording = true, paused = true)
+        RecordingStats.paused = true; broadcastStatus("paused"); updateNotification(paused = true)
     }
     private fun resumeRecording() {
         if (!isRecording.get()) return
-        chunkedRecorder.resume(); markState(recording = true, paused = false); broadcastStatus("recording")
+        chunkedRecorder.resume(); markState(recording = true, paused = false)
+        RecordingStats.paused = false; broadcastStatus("recording"); updateNotification(paused = false)
     }
     private fun triggerBookmark() {
         if (!isRecording.get()) return
@@ -379,7 +435,10 @@ class AudioRecorderService : Service() {
                 Log.i(TAG, "HEARTBEAT #$c elapsed=${elapsed}ms wakelock=${wakeLock?.isHeld}")
                 // 第二道保險：週期性重播狀態，即使 Activity 錯過了變更廣播，
                 // 最多一分鐘內也會自行校正。
-                broadcastStatus(if (chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED) "paused" else "recording")
+                val paused = chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED
+                broadcastStatus(if (paused) "paused" else "recording")
+                // 順手刷新通知的分段數（心跳一分鐘一次，成本可忽略）
+                updateNotification(paused)
                 // 目的地可能在錄音期間恢復（SD 卡插回、雲端重新登入），
                 // 每分鐘嘗試補發布一次待發布檔案。
                 try { PendingPublisher.retryAll(this@AudioRecorderService) }
@@ -394,6 +453,9 @@ class AudioRecorderService : Service() {
         Log.i(TAG, "Service 停止")
         persistRecordingState(false)
         markState(recording = false)
+        RecordingStats.active = false; RecordingStats.paused = false
+        RecordingStats.inCall = false; RecordingStats.level = 0f
+        lastCallState = TelephonyManager.CALL_STATE_IDLE
         heartbeatJob?.cancel()
         audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
@@ -413,15 +475,40 @@ class AudioRecorderService : Service() {
         })
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(paused: Boolean = false): Notification {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags())
         val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, Compat.pendingIntentFlags())
-        return NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
+        // 通知內容如實反映狀態：串流僅在實際啟用時才寫出，不再一律顯示「串流運作中」
+        val streaming = streamingServer != null
+        val seg = RecordingStats.segment.coerceAtLeast(1)
+        val b = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .setContentTitle("監聽錄音進行中").setContentText("背景錄音與即時串流運作中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
-            .setOngoing(true).setCategory(NotificationCompat.CATEGORY_SERVICE).build()
+            .setOnlyAlertOnce(true)
+            .setOngoing(true).setCategory(NotificationCompat.CATEGORY_SERVICE)
+        if (paused) {
+            b.setContentTitle("錄音已暫停")
+                .setContentText("第 $seg 段" + if (streaming) " · 區網串流開啟" else "")
+                .setUsesChronometer(false)
+        } else {
+            val inCall = RecordingStats.inCall
+            b.setContentTitle(if (inCall) "通話中 · 環境錄音" else "錄音進行中")
+                .setContentText("第 $seg 段" + if (streaming) " · 區網串流開啟" else "")
+                // 通知列自帶的計時器：由系統即時走秒，不需每秒喚醒更新
+                .setWhen(System.currentTimeMillis() - RecordingStats.recordedMillis)
+                .setUsesChronometer(true)
+        }
+        return b.build()
+    }
+
+    /** 重新發出前台通知以更新內容（分段數／暫停／通話）。只在狀態變化與心跳時呼叫。 */
+    private fun updateNotification(paused: Boolean) {
+        if (!isRecording.get()) return
+        try {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                .notify(NOTIFICATION_ID, buildNotification(paused))
+        } catch (e: Exception) { Log.w(TAG, "更新通知失敗", e) }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -501,6 +588,7 @@ class AudioRecorderService : Service() {
         private const val WAKELOCK_TIMEOUT_MS = 15 * 60 * 1000L
         private const val STATE_PREFS = "recorder_state"
         private const val KEY_WAS_RECORDING = "was_recording"
+        private const val KEY_LAST_SOURCE = "last_source_ordinal"
         private const val RECOVERY_NOTIFICATION_ID = 3002
         private const val TAG = "AudioRecorderService"
     }

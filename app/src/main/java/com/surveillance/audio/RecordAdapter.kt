@@ -16,7 +16,8 @@ class RecordAdapter(
     private val onPlay: (RecordingEntry) -> Unit,
     private val onShare: (RecordingEntry) -> Unit,
     private val onUpload: (RecordingEntry) -> Unit,
-    private val onDelete: (RecordingEntry) -> Unit
+    private val onDelete: (RecordingEntry) -> Unit,
+    private val onRename: (RecordingEntry) -> Unit = {}
 ) : ListAdapter<RecordingEntry, RecordAdapter.VH>(Diff()) {
 
     class VH(view: View) : RecyclerView.ViewHolder(view) {
@@ -40,8 +41,20 @@ class RecordAdapter(
         holder.btnPlay.setOnClickListener { onPlay(entry) }
         holder.btnShare.setOnClickListener { onShare(entry) }
         holder.btnUpload.setOnClickListener { onUpload(entry) }
-        // 長按刪除：不動既有版面就多一個必要操作
-        holder.itemView.setOnLongClickListener { onDelete(entry); true }
+        // 長按叫出選單（重新命名／刪除）：不動既有三顆按鈕版面，又讓更名可被發現
+        holder.itemView.setOnLongClickListener { v ->
+            android.widget.PopupMenu(v.context, v).apply {
+                menuInflater.inflate(R.menu.menu_record_item, menu)
+                setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        R.id.action_rename -> { onRename(entry); true }
+                        R.id.action_delete -> { onDelete(entry); true }
+                        else -> false
+                    }
+                }
+            }.show()
+            true
+        }
     }
 
     class Diff : DiffUtil.ItemCallback<RecordingEntry>() {

@@ -79,5 +79,24 @@ class CustomFolderStore(
         else entry.uri?.let { DocumentFile.fromSingleUri(context, it)?.delete() } ?: false
     } catch (e: Exception) { Log.e(TAG, "刪除失敗: ${entry.name}", e); false }
 
+    override fun rename(entry: RecordingEntry, newBaseName: String): RecordingEntry? {
+        if (!Compat.hasStorageAccessFramework) return null
+        val target = sanitizeAacName(newBaseName) ?: return null
+        if (target == entry.name) return entry
+        val uri = entry.uri ?: return null
+        return try {
+            // 同資料夾已有同名 → 拒絕（避免兩個同名檔）
+            if (root()?.findFile(target) != null) return null
+            val doc = DocumentFile.fromSingleUri(context, uri) ?: return null
+            // SAF renameTo 在部分雲端供應者（Drive/OneDrive）會失敗並回 false，
+            // 此時如實回報失敗，不假裝成功。
+            if (!doc.renameTo(target)) {
+                Log.w(TAG, "SAF 更名被拒（此供應者可能不支援）：${entry.name}")
+                return null
+            }
+            entry.copy(name = target, uri = doc.uri)
+        } catch (e: Exception) { Log.e(TAG, "更名失敗: ${entry.name}", e); null }
+    }
+
     override val userManaged: Boolean = true
 }

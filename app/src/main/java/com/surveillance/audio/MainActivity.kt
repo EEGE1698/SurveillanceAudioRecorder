@@ -19,11 +19,22 @@ import com.google.android.material.button.MaterialButton
 import com.surveillance.audio.upload.AudioUploadWorker
 import com.google.android.material.button.MaterialButtonToggleGroup
 import java.net.NetworkInterface
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: androidx.appcompat.widget.AppCompatTextView
     private lateinit var tvStreamInfo: androidx.appcompat.widget.AppCompatTextView
     private lateinit var tvStorageInfo: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var tvRecMeter: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var progressLevel: android.widget.ProgressBar
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    /** 錄音體感更新：每 400ms 讀一次 RecordingStats 重繪時間／分段／音量。 */
+    private val meterTick = object : Runnable {
+        override fun run() {
+            refreshMeter()
+            if (isRecording) uiHandler.postDelayed(this, 400)
+        }
+    }
     private lateinit var btnStart: MaterialButton
     private lateinit var btnPause: MaterialButton
     private lateinit var btnStop: MaterialButton
@@ -51,6 +62,11 @@ class MainActivity : AppCompatActivity() {
                     "recording" -> { isRecording = true; isPaused = false; updateUIState() }
                     "paused" -> { isRecording = true; isPaused = true; updateUIState() }
                     "idle" -> { isRecording = false; isPaused = false; updateUIState() }
+                    "call_active" -> { isRecording = true; updateUIState() }
+                    "call_silenced" -> {
+                        val msg = intent.getStringExtra("extra") ?: "通話中麥克風可能被系統靜音"
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    }
                     "fatal" -> {
                         val msg = intent.getStringExtra("extra") ?: "致命錯誤"
                         Toast.makeText(this@MainActivity, "錄音終止: $msg", Toast.LENGTH_LONG).show()
@@ -85,6 +101,7 @@ class MainActivity : AppCompatActivity() {
     private fun initViews() {
         tvStatus = findViewById(R.id.tvStatus); tvStreamInfo = findViewById(R.id.tvStreamInfo)
         tvStorageInfo = findViewById(R.id.tvStorageInfo)
+        tvRecMeter = findViewById(R.id.tvRecMeter); progressLevel = findViewById(R.id.progressLevel)
         btnStart = findViewById(R.id.btnStart); btnPause = findViewById(R.id.btnPause); btnStop = findViewById(R.id.btnStop)
         btnBookmark = findViewById(R.id.btnBookmark); btnHistory = findViewById(R.id.btnHistory)
         btnSettings = findViewById(R.id.btnSettings); btnSync = findViewById(R.id.btnSync)
@@ -176,11 +193,44 @@ class MainActivity : AppCompatActivity() {
                 btnPause.text = "暫停"; btnPause.setIconResource(android.R.drawable.ic_media_pause)
                 tvStreamInfo.text = buildStreamInfo()
             }
+            // 錄音體感：顯示即時計時／分段／音量，並啟動 400ms 更新
+            tvRecMeter.visibility = android.view.View.VISIBLE
+            progressLevel.visibility = android.view.View.VISIBLE
+            startMeter()
         } else {
             btnStart.visibility = MaterialButton.VISIBLE; btnPause.visibility = MaterialButton.GONE; btnStop.visibility = MaterialButton.GONE; btnBookmark.isEnabled = false
             tvStatus.text = "待命"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.green))
             tvStreamInfo.text = "串流：未啟動"
+            stopMeter()
+            tvRecMeter.visibility = android.view.View.GONE
+            progressLevel.visibility = android.view.View.GONE
         }
+    }
+
+    private fun startMeter() {
+        uiHandler.removeCallbacks(meterTick)
+        uiHandler.post(meterTick)
+    }
+
+    private fun stopMeter() { uiHandler.removeCallbacks(meterTick) }
+
+    /** 讀 RecordingStats 重繪「錄了多久／第幾段／音量」。 */
+    private fun refreshMeter() {
+        if (!isRecording) return
+        val secs = RecordingStats.recordedMillis / 1000L
+        val time = String.format(
+            Locale.getDefault(), "%02d:%02d:%02d",
+            secs / 3600, (secs % 3600) / 60, secs % 60
+        )
+        val seg = RecordingStats.segment.coerceAtLeast(1)
+        val head = when {
+            RecordingStats.silenced -> "⚠ 通話中(疑似靜音)"
+            RecordingStats.inCall -> "通話中 · 環境錄音"
+            isPaused -> "已暫停"
+            else -> "錄音中"
+        }
+        tvRecMeter.text = "$head　$time　第 $seg 段"
+        progressLevel.progress = if (isPaused) 0 else (RecordingStats.level * 100f).toInt().coerceIn(0, 100)
     }
 
     /**
@@ -294,6 +344,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        stopMeter()
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
     }
 

@@ -135,6 +135,16 @@ object RecordingLedger {
 
     fun forget(context: Context, path: String) = mutate(context, durable = false) { it.remove(path) }
 
+    /**
+     * 更名時搬移帳本鍵（路徑即鍵）。
+     * 僅對檔案式位置（App 私有目錄）有意義——該處暫存檔即錄音本身，
+     * 改名後保留政策／備份狀態必須跟著新路徑走，否則舊鍵成孤兒、新檔不受保護。
+     * 只在未登記（別處管理的目的地檔）時靜默跳過。
+     */
+    fun rename(context: Context, oldPath: String, newPath: String) = mutate(context, durable = true) { map ->
+        map.remove(oldPath)?.let { map[newPath] = it.copy(path = newPath) }
+    }
+
     // ── 查詢 ──
 
     /** 保留政策不得刪除者：流程尚未走完的檔案。 */
