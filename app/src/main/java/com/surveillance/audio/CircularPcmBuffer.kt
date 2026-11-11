@@ -95,7 +95,9 @@ class CircularPcmBuffer(private val capacityBytes: Int) {
     private fun pendingSinceLocked(mark: Long): Int {
         val diff = written - mark
         if (diff <= 0) return 0
-        return min(diff, capacityBytes.toLong()).toInt()
+        // 上限取目前實際保有的量（size）而非容量：clear() 之後緩衝是空的，
+        // 若仍回報 diff，copySince 會把已被清除的舊資料當成新資料取出。
+        return min(diff, size.toLong()).toInt()
     }
 
     private fun copySinceLocked(mark: Long): Snapshot? {

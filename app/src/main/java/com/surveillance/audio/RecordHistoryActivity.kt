@@ -66,7 +66,7 @@ class RecordHistoryActivity : AppCompatActivity() {
             val pending = if (store.describe() == staging.describe()) emptyList()
                           else staging.list()
                               .filter { it.file?.absolutePath in pendingSet }
-                              .map { it.copy(name = it.name + "（待發布）") }
+                              .map { it.copy(pending = true) }
             val all = (published + pending).sortedByDescending { it.lastModified }
             val desc = StoreFactory.effectiveDescription(this)
             runOnUiThread {
@@ -95,16 +95,31 @@ class RecordHistoryActivity : AppCompatActivity() {
         }
     }
 
-    /** 刪除：同時清掉帳本記錄，避免留下孤兒狀態。 */
+    /**
+     * 刪除：同時清掉帳本記錄，避免留下孤兒狀態。
+     *
+     * - 錄製中的檔案不給刪：Linux 上 unlink 一個正被寫入的檔案不會失敗，
+     *   編碼器會繼續寫進已脫離目錄的檔案，錄音就此無聲無息地消失。
+     *   （存放位置為 App 私有目錄時，錄製中的檔案就列在清單裡。）
+     * - 「待發布」的檔案只存在暫存區，要從暫存區刪；舊版一律叫目的地刪，
+     *   自訂資料夾（SAF）那邊根本沒有這個檔，回傳失敗，帳本卻照樣被清掉，
+     *   結果檔案還躺在暫存區、清單上看不到、也不會再被發布。
+     * - 只有真的刪成功才動帳本。
+     */
     private fun deleteEntry(entry: RecordingEntry) {
+        val recording = RecordingLedger.recordingPaths(this)
+        if (entry.file?.absolutePath in recording) {
+            Toast.makeText(this, "此檔錄製中，請先停止或等待分段結束", Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("刪除錄音")
             .setMessage("確定刪除「${entry.name}」？此操作無法復原。")
             .setPositiveButton("刪除") { _, _ ->
                 Thread {
-                    val store = StoreFactory.create(this)
+                    val store = if (entry.pending) StoreFactory.staging(this) else StoreFactory.create(this)
                     val ok = store.delete(entry)
-                    entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
+                    if (ok) entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, if (ok) "已刪除" else "刪除失敗", Toast.LENGTH_SHORT).show()
@@ -147,7 +162,7 @@ class RecordHistoryActivity : AppCompatActivity() {
      * 這類檔案請等它完成（列表會自動刷新）再改。
      */
     private fun renameEntry(entry: RecordingEntry) {
-        if (entry.name.contains("（待發布）")) {
+        if (entry.pending) {
             Toast.makeText(this, "此檔尚在發布中，完成後才能改名", Toast.LENGTH_SHORT).show()
             return
         }
@@ -197,7 +212,7 @@ class RecordHistoryActivity : AppCompatActivity() {
 
     /** 把暫存區尚未備份的檔案排入雲端備份。 */
     private fun syncAllPending() {
-        val dir = getExternalFilesDir("recordings") ?: return
+        val dir = StoreFactory.staging(this).dir
         val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray<File>()
         val active = RecordingLedger.recordingPaths(this)
         val ready = all.filter { it.absolutePath !in active && it.length() > 0 }

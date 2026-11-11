@@ -34,7 +34,8 @@ class RecordAdapter(
 
     override fun onBindViewHolder(holder: VH, position: Int) {
         val entry = getItem(position)
-        holder.name.text = entry.name
+        // 「待發布」只是顯示用的標記，不寫進檔名（檔名本身可能含任何字，不能拿來判斷狀態）
+        holder.name.text = if (entry.pending) entry.name + "（待發布）" else entry.name
         holder.size.text = String.format(Locale.getDefault(), "%.2f MB", entry.sizeMb)
         holder.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault())
             .format(Date(entry.lastModified))
@@ -59,7 +60,7 @@ class RecordAdapter(
 
     class Diff : DiffUtil.ItemCallback<RecordingEntry>() {
         override fun areItemsTheSame(oldItem: RecordingEntry, newItem: RecordingEntry) =
-            oldItem.name == newItem.name
+            oldItem.name == newItem.name && oldItem.pending == newItem.pending
         override fun areContentsTheSame(oldItem: RecordingEntry, newItem: RecordingEntry) =
             oldItem == newItem
     }

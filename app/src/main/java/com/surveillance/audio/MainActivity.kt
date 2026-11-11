@@ -50,6 +50,13 @@ class MainActivity : AppCompatActivity() {
     private val PERMISSIONS: Array<String> = buildList {
         add(Manifest.permission.RECORD_AUDIO)
         add(Manifest.permission.READ_PHONE_STATE)
+        // Android 6～9（API 23～28）：寫入公開的 Music 資料夾需要 WRITE_EXTERNAL_STORAGE，
+        // 且它是「執行期權限」——只在 Manifest 宣告不夠，必須向使用者要。
+        // 舊版漏了這一步，這幾個版本上 Music 一律寫入失敗、靜默退回私有目錄，
+        // 違反「至少要能存在 Music」的需求。API 19～22 是安裝時授權，API 29+ 改走 MediaStore 不需要。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(Manifest.permission.BLUETOOTH_CONNECT)
     }.toTypedArray()
@@ -167,7 +174,9 @@ class MainActivity : AppCompatActivity() {
     private fun triggerBookmark() { startService(Intent(this, AudioRecorderService::class.java).apply { action = AudioRecorderService.ACTION_BOOKMARK }) }
 
     private fun syncAll() {
-        val dir = getExternalFilesDir("recordings") ?: return
+        // 與錄音器／暫存區用同一個目錄解析（getExternalFilesDir 回 null 時退回 filesDir），
+        // 舊版這裡直接 return，使用者按了同步卻毫無反應也沒有提示。
+        val dir = com.surveillance.audio.storage.StoreFactory.staging(this).dir
         val all = dir.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()
         // 排除錄音器正在寫入的檔案：其 ADTS 尚未寫完，上傳會在雲端留下損毀備份
         // 讀帳本而非 settings.activeRecordingPaths：後者只在輪替時刷新，會殘留已關檔的檔案
@@ -239,19 +248,21 @@ class MainActivity : AppCompatActivity() {
      * 完成後再回主執行緒更新 UI。
      */
     private fun updateStorageInfo() {
-        val dir = getExternalFilesDir("recordings")
         Thread {
             val store = com.surveillance.audio.storage.StoreFactory.create(this)
             val entries = store.list()
             val total = entries.sumOf { it.sizeBytes }
-            val staged = (dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()).size
+            // 「待發布」只算帳本裡確實還沒送到目的地的檔案。
+            // 舊版數暫存目錄裡所有 .aac：錄音中的那一段永遠被算成待發布，
+            // 存放位置為 App 私有目錄時更是每個錄音都被算進去。
+            val pending = com.surveillance.audio.storage.RecordingLedger.publishPendingPaths(this).size
             // 一併顯示真實路徑：錄音存在 /Android/data/... ，
             // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
             val text = String.format(
                 "%.2f MB (%d 個檔案)\n存放於 %s%s",
                 total / (1024.0 * 1024.0), entries.size,
                 com.surveillance.audio.storage.StoreFactory.effectiveDescription(this),
-                if (staged > 0) "\n暫存區尚有 $staged 個待發布" else ""
+                if (pending > 0) "\n暫存區尚有 $pending 個待發布" else ""
             )
             runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
         }.start()
@@ -356,5 +367,19 @@ class MainActivity : AppCompatActivity() {
                 grantResults.getOrNull(it) != PackageManager.PERMISSION_GRANTED
         }
         if (micDenied) Toast.makeText(this, "未授予麥克風權限，無法錄音", Toast.LENGTH_LONG).show()
+
+        // 儲存權限（API 23～28）被拒不擋錄音，但要明說後果：檔案會留在私有暫存區
+        val storageIdx = permissions.indexOf(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        if (storageIdx >= 0) {
+            if (grantResults.getOrNull(storageIdx) == PackageManager.PERMISSION_GRANTED) {
+                // 剛授權：先前因無權限而卡在待發布的錄音，立刻補送到音樂資料夾
+                try { com.surveillance.audio.storage.PendingPublisher.retryAll(applicationContext) } catch (_: Exception) {}
+                updateStorageInfo()
+            } else {
+                Toast.makeText(this,
+                    "未授予儲存權限：錄音暫存在 App 私有目錄，授權後才會搬到音樂資料夾",
+                    Toast.LENGTH_LONG).show()
+            }
+        }
     }
 }

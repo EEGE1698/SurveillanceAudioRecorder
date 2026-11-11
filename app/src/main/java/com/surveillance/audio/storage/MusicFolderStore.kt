@@ -65,9 +65,8 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
 
             // 寫入後驗證長度：磁碟滿或複製被截斷時，MediaStore 不會報錯，
             // 少了這一步會把不完整的檔案當成發布成功，接著暫存檔被刪 → 唯一完整副本消失。
-            val written = queryLength(uri)
-            if (written != expected) {
-                Log.e(TAG, "長度不符（預期 $expected，實得 $written），捨棄：${staged.name}")
+            if (!lengthMatches(uri, expected)) {
+                Log.e(TAG, "長度不符，捨棄：${staged.name}")
                 resolver.delete(uri, null, null)
                 return false
             }
@@ -80,6 +79,26 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
             uri?.let { try { resolver.delete(it, null, null) } catch (_: Exception) {} }
             false
         }
+    }
+
+    /**
+     * 目的地檔案長度是否等於預期。
+     *
+     * 不能只信 MediaStore 的 SIZE 欄位：Android 10+ 該欄位要等媒體掃描完成才更新，
+     * 剛寫完立刻查常是 0，會把成功的複製誤判成截斷、刪掉重來，結果永遠發布不了
+     * （錄音一直卡在「待發布」，每分鐘重試一次又失敗）。
+     * 對檔案描述元做 fstat 取得的是寫入當下的真實大小；兩者任一吻合即視為完整。
+     */
+    private fun lengthMatches(uri: android.net.Uri, expected: Long): Boolean {
+        val viaFd = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        } catch (e: Exception) { Log.w(TAG, "fstat 失敗，改查 SIZE 欄位", e); -1L }
+        if (viaFd == expected) return true
+        val viaColumn = queryLength(uri)
+        if (viaColumn != expected) {
+            Log.e(TAG, "長度不符（預期 $expected，fstat $viaFd，SIZE 欄位 $viaColumn）")
+        }
+        return viaColumn == expected
     }
 
     private fun queryLength(uri: android.net.Uri): Long = try {

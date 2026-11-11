@@ -112,9 +112,19 @@ class ChunkedAudioRecorder(private val context: Context) {
     /** 目前分段的檔名前綴：一般為 REC，通話期間切為 CALL（獨立音檔）。 */
     @Volatile private var segmentTag = "REC"
     @Volatile private var inCall = false
-    /** 通話中連續低電平累計毫秒，用於判斷系統是否已把麥克風靜音。 */
-    private var callLowLevelMs = 0L
+    /** 通話中麥克風被系統靜音的偵測（連續數秒近乎全零，聲音回來即解除）。 */
+    private val silenceDetector = SilenceDetector(SILENCE_PEAK, SILENCE_WARN_MS)
+    /** 同一通話只跳一次提示，避免靜音／有聲反覆切換時洗版。 */
     private var callSilenceWarned = false
+
+    /**
+     * 目前分段的起點（elapsedRealtime）。
+     * 必須是欄位而不是迴圈裡的區域變數：分段也會因通話開始／結束、暫停後恢復而輪替，
+     * 這些路徑都不在迴圈內。計時基準若沒跟著重置，新分段會被舊起點算成「已超時」，
+     * 一開始就被切掉，留下只有幾秒的碎檔（例如第 9 分 50 秒接電話，
+     * CALL 段 10 秒後就被截斷；或暫停一小時後恢復，立刻又輪替一次）。
+     */
+    @Volatile private var segmentStartMs = 0L
 
     enum class State { IDLE, RECORDING, PAUSED }
     @Volatile var currentState = State.IDLE
@@ -140,7 +150,9 @@ class ChunkedAudioRecorder(private val context: Context) {
         sessSampleRate = settings.sampleRate
         sessMono = settings.isMono
         sessBitrate = settings.bitrate
-        segmentTag = "REC"; inCall = false; callLowLevelMs = 0L; callSilenceWarned = false
+        segmentTag = "REC"; inCall = false; silenceDetector.reset(); callSilenceWarned = false
+        segmentStartMs = android.os.SystemClock.elapsedRealtime()
+        shouldRotate.set(false)
         RecordingStats.reset(sessSampleRate)
         RecordingStats.active = true
         isPaused = false
@@ -170,7 +182,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         val channels = sessChannels
         val bytesPerSample = sessBytesPerSample
         val maxBookmarkBytes = sessSampleRate * bytesPerSample * PRE_ROLL_SECONDS
-        bookmarkBuffer = CircularPcmBuffer(maxBookmarkBytes)
+        bookmarkBuffer = allocatePreRollBuffer(maxBookmarkBytes, bytesPerSample)
 
         recordJob = scope.launch {
             try {
@@ -187,16 +199,16 @@ class ChunkedAudioRecorder(private val context: Context) {
                 audioRecord?.startRecording()
                 rotateMutex.withLock { rotateEncoderInternal() }
 
-                val segmentMillis = settings.segmentDurationMinutes * 60 * 1000L
+                // 設定值異常（0、負數）時不可讓分段時長變成 0：那會每秒輪替一次。
+                val segmentMillis = settings.segmentDurationMinutes.coerceIn(1, 24 * 60) * 60 * 1000L
                 // 用 elapsedRealtime 而非 currentTimeMillis：
                 // 後者會因 NTP 校時、使用者改時間、時區變更而跳動，
                 // 造成分段提前輪替或遲遲不輪替。
-                var segmentStart = android.os.SystemClock.elapsedRealtime()
-
+                // 起點由 rotateEncoderInternal() 在每次真正換檔時重置（見 segmentStartMs）。
                 val timerJob = launch {
                     while (isRunning.get() && isActive) {
                         delay(1000)
-                        if (!isPaused && android.os.SystemClock.elapsedRealtime() - segmentStart >= segmentMillis) {
+                        if (!isPaused && android.os.SystemClock.elapsedRealtime() - segmentStartMs >= segmentMillis) {
                             shouldRotate.set(true)
                         }
                     }
@@ -245,7 +257,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                     // 若在暫停時仍累加，恢復後 bookmark 軌的 PTS 會憑空跳過整段暫停時間，
                     // 造成時間戳斷裂、部分播放器無法正常解碼。
                     // 同時也不寫入環狀緩衝——使用者按暫停就是不要錄這段。
-                    if (isPaused) continue
+                    if (isPaused) { RecordingStats.level = 0f; continue }
 
                     val samplesInRead = read / bytesPerSample
 
@@ -263,29 +275,31 @@ class ChunkedAudioRecorder(private val context: Context) {
                     bookmarkBuffer.write(buffer, read) { totalSamples += samplesInRead }
 
                     // —— 錄音體感：更新即時統計（供主畫面與通知讀取）——
-                    val peak = peakLevel(buffer, read)
+                    val peak = PcmLevel.peak(buffer, read)
                     RecordingStats.level = peak
                     RecordingStats.recordedSamples = totalSamples
                     RecordingStats.segment = chunkIndex
-                    // 通話中靜音偵測：一般（非系統預載）App 在通話中麥克風常被系統靜音
-                    // （讀到接近零）。連續數秒低於門檻即提醒，避免使用者以為有錄到卻一片空白。
+                    // 通話中靜音偵測：一般（非系統預載）App 在通話中，麥克風串流會被系統靜音，
+                    // 讀回來是「全零」。連續數秒全零即提醒，避免使用者以為有錄到卻一片空白；
+                    // 聲音恢復就解除狀態（舊版旗標只升不降，畫面會一直卡在「疑似靜音」）。
                     if (inCall) {
                         val frameMs = samplesInRead * 1000L / sessSampleRate
-                        if (peak < SILENCE_PEAK) {
-                            callLowLevelMs += frameMs
-                            if (!callSilenceWarned && callLowLevelMs >= SILENCE_WARN_MS) {
-                                callSilenceWarned = true
+                        when (silenceDetector.onFrame(peak, frameMs)) {
+                            true -> {
                                 RecordingStats.silenced = true
-                                broadcastCallSilenced()
+                                if (!callSilenceWarned) {
+                                    callSilenceWarned = true
+                                    broadcastCallSilenced()
+                                }
                             }
-                        } else {
-                            callLowLevelMs = 0L
+                            false -> RecordingStats.silenced = false
+                            null -> Unit
                         }
                     }
 
+                    // 起點重置在 rotateEncoderInternal() 內，這裡不用再補。
                     if (shouldRotate.compareAndSet(true, false) && !isPaused) {
                         rotateMutex.withLock { rotateEncoderInternal() }
-                        segmentStart = android.os.SystemClock.elapsedRealtime()
                     }
                 }
                 timerJob.cancel()
@@ -407,7 +421,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             Cmd.CALL_BEGIN -> {
                 if (inCall) return
                 inCall = true; RecordingStats.inCall = true
-                callLowLevelMs = 0L; callSilenceWarned = false; RecordingStats.silenced = false
+                silenceDetector.reset(); callSilenceWarned = false; RecordingStats.silenced = false
                 // 通話段獨立成檔（CALL_ 前綴）。暫停中則只改前綴，恢復時才開新檔。
                 segmentTag = "CALL"
                 if (!isPaused) rotateEncoderInternal()
@@ -416,7 +430,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             Cmd.CALL_END -> {
                 if (!inCall) return
                 inCall = false; RecordingStats.inCall = false
-                callLowLevelMs = 0L; callSilenceWarned = false; RecordingStats.silenced = false
+                silenceDetector.reset(); callSilenceWarned = false; RecordingStats.silenced = false
                 segmentTag = "REC"
                 if (!isPaused) rotateEncoderInternal()
                 Log.i(TAG, "通話結束：環境錄音恢復一般分段 (REC)")
@@ -577,17 +591,17 @@ class ChunkedAudioRecorder(private val context: Context) {
                 bookmarkEncoder = null
                 bookmarkFile = null
                 onResult(null)
+            } catch (e: OutOfMemoryError) {
+                // 取回溯快照要再配一份與緩衝等大的陣列（約 16MB 起），舊機可能配不到。
+                // 這是附加功能：放棄本次標記即可，不能讓 Error 一路拋出去崩掉主錄音。
+                Log.e(TAG, "Bookmark 記憶體不足，放棄本次（主錄音不受影響）", e)
+                try { encoder?.stop() } catch (_: Exception) {}
+                bookmarkEncoder = null
+                bookmarkFile = null
+                onResult(null)
             } finally {
                 // 成功時改由 bookmarkJob 的 finally 負責解鎖旗標
                 if (!ok) bookmarkBusy.set(false)
-            }
-        }
-    }
-
-    fun switchAudioRoute(source: AudioRouteManager.AudioSource) {
-        scope.launch {
-            rotateMutex.withLock {
-                audioRecord?.let { applyPreferredDevice(it, source) }
             }
         }
     }
@@ -620,6 +634,10 @@ class ChunkedAudioRecorder(private val context: Context) {
                 handleFatal("無法建立編碼器：${e.message ?: e.javaClass.simpleName}")
             } else {
                 Log.e(TAG, "新 Encoder 建立失敗，沿用舊 Encoder 繼續寫入", e)
+                // 沿用舊檔時也要重算起點：否則計時器因「已超時」而每秒再要求一次輪替，
+                // 變成每秒開檔、失敗、刪檔的重試風暴。下一次重試等到再過一個分段時長。
+                segmentStartMs = android.os.SystemClock.elapsedRealtime()
+                shouldRotate.set(false)
             }
             return
         }
@@ -631,6 +649,11 @@ class ChunkedAudioRecorder(private val context: Context) {
         currentEncoderStartSamples = totalSamples
         chunkIndex++
         RecordingStats.segment = chunkIndex
+        // 每一次真正換檔都重置分段計時，並清掉尚未消化的輪替請求：
+        // 輪替可能由計時器、通話開始／結束、暫停後恢復、低電量中斷任一方觸發，
+        // 新檔一出現，其餘觸發都已過時，否則剛開的新檔會緊接著又被切一次。
+        segmentStartMs = android.os.SystemClock.elapsedRealtime()
+        shouldRotate.set(false)
 
         // 順序很重要：必須等舊 encoder 完全停止（檔案已 flush 並關閉）
         // 才把舊檔從「錄製中」清單移除。若先移除，UI 會在 MediaCodec
@@ -787,27 +810,34 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     /**
-     * 取這批 PCM 的峰值振幅（0f~1f）。16-bit 小端序，以固定間隔抽樣降低成本。
-     * 僅供「體感音量」與通話靜音判斷，不需逐一樣本精算。
+     * 配置 Bookmark 的回溯緩衝（預設 3 分鐘 PCM：44.1kHz 單聲道約 16MB，48kHz 立體聲約 35MB）。
+     *
+     * 這塊記憶體在每次錄音開始就要一次配齊，Android 4.4 一類的舊機堆積上限只有 48～64MB，
+     * 配不到時拋的是 OutOfMemoryError（Error，不是 Exception），沒人接就整個 App 崩潰——
+     * 而錄音本身明明還能進行。所以配不到就逐次對半縮短回溯長度，
+     * 讓「標記重點」這個附加功能降級，絕不連累主錄音。
      */
-    private fun peakLevel(buf: ByteArray, len: Int): Float {
-        var peak = 0
-        var i = 0
-        val step = 2 * SAMPLE_STRIDE
-        while (i + 1 < len) {
-            val lo = buf[i].toInt() and 0xff
-            val hi = buf[i + 1].toInt()       // 高位元組已帶符號，直接組出帶符號 16-bit
-            val s = (hi shl 8) or lo
-            val a = if (s < 0) -s else s
-            if (a > peak) peak = a
-            i += step
+    private fun allocatePreRollBuffer(wantedBytes: Int, bytesPerSample: Int): CircularPcmBuffer {
+        val minBytes = sessSampleRate * bytesPerSample * MIN_PRE_ROLL_SECONDS
+        var bytes = wantedBytes
+        while (true) {
+            try {
+                return CircularPcmBuffer(bytes)
+            } catch (e: OutOfMemoryError) {
+                // 維持整數個取樣框的對齊，否則快照開頭會切在樣本中間而整段雜音
+                val next = (bytes / 2) / bytesPerSample * bytesPerSample
+                if (next < minBytes) throw e
+                Log.w(TAG, "記憶體不足，Bookmark 回溯緩衝由 ${bytes / 1024}KB 縮為 ${next / 1024}KB")
+                bytes = next
+            }
         }
-        return (peak / 32768f).coerceIn(0f, 1f)
     }
 
     companion object {
         private const val TAG = "ChunkedAudioRecorder"
         private const val PRE_ROLL_SECONDS = 180   // 前 3 分鐘
+        /** 記憶體吃緊時回溯緩衝最短只縮到這個長度，再不行就放棄（拋出 OOM）。 */
+        private const val MIN_PRE_ROLL_SECONDS = 10
         private const val POST_ROLL_SECONDS = 420  // 後 7 分鐘
         private const val MAX_RETRY = 5
         /** Bookmark 追趕輪數上限 */
@@ -816,11 +846,13 @@ class ChunkedAudioRecorder(private val context: Context) {
         private const val HANDOFF_THRESHOLD_BYTES = 16 * 1024
         private const val MAX_READ_ERRORS = 50
         private const val READ_ERROR_BACKOFF_MS = 50L
-        /** 音量抽樣間隔（每 N 個樣本取一個算峰值）。 */
-        private const val SAMPLE_STRIDE = 16
-        /** 低於此峰值（約 -40 dBFS）視為近乎無聲。 */
-        private const val SILENCE_PEAK = 0.01f
-        /** 通話中連續低電平超過此毫秒數即判定被靜音。 */
+        /**
+         * 低於此峰值視為「被系統靜音」：4/32768（約 -78 dBFS，也就是只剩 3 個 LSB 以內）。
+         * 系統靜音時讀回的是全零；真實麥克風即使在很安靜的房間，底噪也遠高於這個值。
+         * 舊版用 0.01（-40 dBFS），安靜房間的底噪峰值就會低於它，造成整通電話誤報靜音。
+         */
+        private const val SILENCE_PEAK = 4f / 32768f
+        /** 通話中連續全零超過此毫秒數即判定被靜音。 */
         private const val SILENCE_WARN_MS = 3000L
     }
 }

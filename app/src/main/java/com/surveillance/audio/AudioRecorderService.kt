@@ -157,7 +157,15 @@ class AudioRecorderService : Service() {
                 val ordinal = intent.getIntExtra(EXTRA_AUDIO_SOURCE, -1)
                 val sources = AudioRouteManager.AudioSource.values()
                 if (ordinal in sources.indices) {
-                    chunkedRecorder.switchAudioRoute(sources[ordinal])
+                    if (isRecording.get()) {
+                        // 經 AudioRouteManager 切換：它負責藍牙 SCO／通訊裝置的啟停，
+                        // 並更新 currentSource，路徑失效時的自動降級才知道「現在用的是藍牙」。
+                        // 舊版只對 AudioRecord 設 preferredDevice：API 31 以下根本沒啟用 SCO，
+                        // currentSource 也沒更新，錄音中切到藍牙等於沒切，拔掉也不會降級。
+                        audioRouteManager.switchRoute(chunkedRecorder.getAudioRecord(), sources[ordinal])
+                        // 記住最新選擇：被系統終止後自動恢復時沿用，而不是退回開始錄音時選的那個。
+                        persistLastSource(ordinal)
+                    }
                 } else {
                     Log.w(TAG, "忽略非法的音源索引: $ordinal")
                 }
@@ -220,6 +228,9 @@ class AudioRecorderService : Service() {
             settings.streamingToken = null
             null
         }
+        // 第一則前台通知是在 streamingServer 賦值之前建的，會漏掉「區網串流開啟」；
+        // 賦值後立刻補發一次，不必等一分鐘後的心跳才修正。
+        updateNotification(paused = false)
 
         // 路由：先讓 AudioManager 完成 SCO／通訊裝置綁定，
         // 此時 AudioRecord 尚未建立，故傳 null（switchRoute 已支援）
@@ -297,17 +308,19 @@ class AudioRecorderService : Service() {
      *  3. 若系統把麥克風靜音，偵測到後如實提醒（見 CALL_SILENCED）
      * 通話結束恢復一般 REC_ 分段。
      *
-     * 只在狀態「真的改變」時動作，避免 RINGING→OFFHOOK 連續事件重複輪替。
+     * 只在狀態「真的改變」時動作。
+     *
+     * 只有 OFFHOOK（已接通或撥出中）才算通話。RINGING 只是響鈴：
+     * 此時系統尚未靜音麥克風，若把響鈴也算通話，漏接或拒接時會憑空切出一個
+     * 只有響鈴聲的 CALL_ 檔，接聽前那幾秒的環境音也會被誤標成通話段。
      */
     private fun handleCallState(state: Int) {
         if (state == lastCallState) return
         val prev = lastCallState
         lastCallState = state
         if (!isRecording.get()) return
-        val wasInCall = prev == TelephonyManager.CALL_STATE_RINGING ||
-            prev == TelephonyManager.CALL_STATE_OFFHOOK
-        val nowInCall = state == TelephonyManager.CALL_STATE_RINGING ||
-            state == TelephonyManager.CALL_STATE_OFFHOOK
+        val wasInCall = prev == TelephonyManager.CALL_STATE_OFFHOOK
+        val nowInCall = state == TelephonyManager.CALL_STATE_OFFHOOK
         if (nowInCall && !wasInCall) {
             Log.w(TAG, "偵測到通話：環境錄音切為獨立分段（不中斷）")
             chunkedRecorder.onCallBegin()
@@ -462,7 +475,10 @@ class AudioRecorderService : Service() {
         streamingServer?.shutdown(); streamingServer = null
         SettingsManager(this).streamingToken = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
-        Compat.stopForegroundCompat(this); stopSelf()
+        // isRecording 已先設為 false，之後才輪到 updateNotification 的一律直接略過；
+        // 已在 notify 途中的則由 notifLock 等它做完，再移除通知。
+        synchronized(notifLock) { Compat.stopForegroundCompat(this) }
+        stopSelf()
         broadcastStatus("idle")
     }
 
@@ -504,12 +520,19 @@ class AudioRecorderService : Service() {
 
     /** 重新發出前台通知以更新內容（分段數／暫停／通話）。只在狀態變化與心跳時呼叫。 */
     private fun updateNotification(paused: Boolean) {
-        if (!isRecording.get()) return
-        try {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
-                .notify(NOTIFICATION_ID, buildNotification(paused))
-        } catch (e: Exception) { Log.w(TAG, "更新通知失敗", e) }
+        // 與 stopRecording() 的移除前台通知互斥：心跳在 IO 執行緒發通知，停止在主執行緒移除。
+        // 若檢查完 isRecording 之後、notify 之前剛好被移除，這則通知會「復活」成
+        // 一個已無服務支撐、使用者也滑不掉的幽靈通知。
+        synchronized(notifLock) {
+            if (!isRecording.get()) return
+            try {
+                (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                    .notify(NOTIFICATION_ID, buildNotification(paused))
+            } catch (e: Exception) { Log.w(TAG, "更新通知失敗", e) }
+        }
     }
+
+    private val notifLock = Any()
 
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onDestroy() {

@@ -1005,3 +1005,122 @@ STOP 在那之間進來會被隨後的 `set(false)` 吃掉。
 ＋手寫 androidx/material/work/NanoHTTPD 樁＋由 `res/` 產生的 `R.kt` 編譯：
 **29 個原始檔、零錯誤、197 個 class**。XML 全部合法、新版面 id 齊備、
 API 19 守衛與鎖順序複查通過。（本環境仍無法連 Google/Maven/Gradle，無法打包 APK，交付原始碼。）
+
+---
+
+## 第十七輪：全面查 BUG 並直接修復（v17），與通話錄音的 GitHub 調查
+
+本輪重讀全部原始碼，凡確認的缺陷一律直接修復。**全部仍未在實機上執行過**，
+首次安裝請依文末「已知限制與實機測試建議」逐項驗證。
+
+### 修正（皆為讀碼確認的缺陷）
+
+**資料遺失／功能靜默失效**
+1. **Android 6–9 從未請求儲存權限**：`WRITE_EXTERNAL_STORAGE` 在 API 23–28 是執行期權限
+   （19–22 安裝即授予；29+ 走 MediaStore 不需要）。舊版沒要，寫入 Music 資料夾靜默失敗、
+   退回私有目錄，違反「至少能存 Music」。→ `MainActivity` 僅在 API 23–28 請求，授權後自動重試
+   待發布並更新儲存資訊，拒絕則提示。
+2. **MediaStore 長度驗證誤判（Android 10+）**：`SIZE` 欄位在媒體掃描完成前常是 0 或舊值，
+   成功的複製被當成截斷而刪除重來，錄音永遠卡在「待發布」。→ `MusicFolderStore.lengthMatches`
+   先對檔案描述元 fstat 取真實大小，再看 `SIZE`，任一吻合即視為完整；SAF 同理。
+3. **SAF 暫存檔名變成 `xxx.aac.part.aac`**：以 `audio/aac` 建立 `.part` 時，系統會因副檔名與
+   MIME 不符而補 `.aac`。清除殘留時找不到它，且它以 `.aac` 結尾，中斷後會被當成真錄音列進歷史。
+   → 暫存檔改以 `application/octet-stream` 建立，檔名原樣保留。
+4. **刪除／改名「待發布」檔**：舊版靠檔名含「（待發布）」辨識，使用者改名後就失效；刪除一律對目的地
+   操作，失敗卻仍清掉帳本記錄，暫存區留下孤兒檔。→ `RecordingEntry.pending` 欄位；
+   待發布一律對暫存區操作，成功才清帳本。
+5. **備份關閉、未選資料夾、授權被撤銷時，暫存檔永遠不被清**：`AudioUploadWorker` 各略過路徑補上
+   `finishStaging`；檔案已不存在時從帳本移除。
+6. **可刪除錄製中的檔案**：刪除前加守門。
+
+**分段、通話、通知**
+7. **分段計時在通話／暫停／輪替後不歸零**：舊版起點只在 `start()` 設定，之後的輪替（計時、通話開始或
+   結束、暫停恢復、低電量中斷）都不重置，下一段會提早或緊接著又被切一次。→ 起點改為 `segmentStartMs`，
+   每次真正換檔都重置並清掉尚未消化的輪替請求；「新編碼器建立失敗而沿用舊檔」的分支也要重置，
+   否則會每秒開檔、失敗、刪檔的重試風暴。分段時長另加 `coerceIn(1, 1440)`，異常值不再變成每秒輪替。
+8. **通話靜音偵測**：舊門檻過高（安靜的房間也被判靜音），且旗標不會解除，之後一直顯示「疑似靜音」。
+   系統對一般 App 的通話靜音是**全零**資料而非小聲，故門檻改貼近 0（峰值 < 4/32768 且連續 3 秒），
+   聲音恢復即解除。邏輯抽成 `AudioMath.kt`（`PcmLevel`／`SilenceDetector`，純 Kotlin、可在 JVM 單元測試）。
+9. **來電響鈴被當成通話**：`handleCallState` 只認 `OFFHOOK`；響鈴與未接來電不再切出 `CALL_` 分段。
+10. **通話中切換輸入裝置無效且有副作用**：系統是對「錄音用戶端」靜音，換麥克風沒有任何幫助。
+    移除通話流程對 `switchAudioRoute` 的呼叫；手動切換（`ACTION_SWITCH_ROUTE`）僅在錄音中處理並記住音源。
+11. **通知競態**：`notify` 與 `stopForeground` 在不同執行緒交錯時，停止後通知可能被重新貼出而變成殭屍通知。
+    → `notifLock` 序列化；`startRecording` 結尾補一次 `updateNotification(paused = false)`，
+    讓通知文字（串流是否開啟）在開始時就正確。
+12. **3 分鐘回溯緩衝在低記憶體舊機配置失敗 → OOM 崩潰**：`allocatePreRollBuffer` 失敗時容量減半重試
+    （下限 10 秒）；`triggerBookmark` 補上 `catch OutOfMemoryError`。
+13. **`CircularPcmBuffer.pendingSince` 在 `clear()` 後仍回報舊資料**：上限改為目前實際保有量而非容量，
+    否則 `copySince` 會把已清掉的舊資料當成新資料取出。
+
+**列表、檔名、版面、設定**
+14. **自訂資料夾（SAF）列表極慢**：`DocumentFile` 的每個 getter 都是一次跨程序查詢，十分鐘一檔、
+    一週破千檔就是 4000–5000 次 IPC。→ 對子項目 URI 做**單次**游標查詢（`queryChildren`），
+    該查詢失敗才退回逐檔；依檔名找檔與更名也走同一路。
+15. **檔名清洗**：長度改以 UTF-8 **位元組**計（含 `.aac` 上限 200）。舊版「120 字元」會放行
+    120 個中文字（360 位元組），`renameTo` 必然失敗；另擋開頭「.」（隱藏檔，改完名會從列表消失）
+    與控制字元。
+16. **版面**：`paddingHorizontal`、`layout_marginVertical` 等 API 26 才有的屬性在 19–25 被忽略，
+    改用相容寫法；歷史列表底部留白 96dp。
+17. **`allowBackup="false"`（行為變更）**：舊值 `true` 會讓錄音設定與帳本（內含本機檔案路徑）
+    進系統備份，還原到別台機器後路徑與 SAF 授權都對不上。代價：換機不會自動還原設定。
+
+### 本輪採用的平台事實
+- `WRITE_EXTERNAL_STORAGE`：API 19–22 安裝即授予、23–28 執行期、29+ 不適用。
+- Android 10+ 的 MediaStore `SIZE` 在掃描完成前可能落後；fstat 才是寫入當下的真實大小。
+- SAF `createFile(mime, name)` 在 MIME 與副檔名不符時由供應者補副檔名；`octet-stream` 則原樣保留。
+- `DocumentFile` 的 name／length／lastModified／isFile 每次都是一次 content provider 查詢。
+- 一般 App 在通話（`MODE_IN_CALL`）中，錄音串流被**逐用戶端**靜音（讀回全零）；
+  更換輸入裝置不影響此判定。`VOICE_CALL`／`VOICE_UPLINK`／`VOICE_DOWNLINK` 需要
+  `CAPTURE_AUDIO_OUTPUT`（系統／特權 App 或 ADB shell 身分才有）。
+
+### 通話錄音：GitHub 專案怎麼做（調查結果，**未實作**）
+- **系統特權／root**：[BCR](https://github.com/chenxiaolong/BCR) 以 Magisk 模組或自訂 ROM 裝進特權區，
+  取得 `CAPTURE_AUDIO_OUTPUT` 後直接開 `VOICE_CALL`／`UPLINK`／`DOWNLINK`；其說明註明兩側分離錄音
+  只有 Pixel 可靠。axet 的 Call Recorder 另有 root 解法
+  （[issue #134](https://gitlab.com/axet/android-call-recorder/-/issues/134)）。
+- **Shizuku／ADB shell 助手**：[ShizuCallRecorder](https://github.com/kitsumed/ShizuCallRecorder)
+  沿用 scrcpy-server 的作法，以 `app_process` 起一個 shell 身分的程序，錄 `voice-call` 系列音源後把資料
+  送回 App，不需 root。scrcpy 3.2 起提供 `voice-call`／`voice-call-uplink`／`voice-call-downlink`，
+  並修了 Android 16 的擷取（[發行說明](https://newreleases.io/project/github/Genymobile/scrcpy/release/v3.2)）。
+- **原廠撥號程式的錄音＋匯入**：[BCR-GUI](https://github.com/nicorac/bcr-gui) 不碰音訊，讓使用者以 SAF 選原廠
+  錄音資料夾，依 JSON 附檔或檔名範本建索引，在自己的畫面播放。
+- **無障礙服務＋`VOICE_RECOGNITION`**：只錄得到使用者這一側，Google Play 自 2022-05-11 起禁止。不採用。
+
+**結論**：Android 10 以上，要同時滿足「環境錄音不中斷、通話另存、聽得到對話」，只有
+Shizuku／ADB shell 助手可行；以下僅為框架，**需使用者確認後才實作**：
+OFFHOOK → 服務請助手開 `MIC`＋`VOICE_CALL`（AIDL，經 Shizuku 綁定）→ PCM 經 `ParcelFileDescriptor`
+管線回到 App → 既有 `AacAudioEncoder` 與「暫存→發布→備份」流程照舊 → 通話結束收檔；
+歷史頁分 全部／環境／通話 三個分頁。助手只負責開音源與搬 PCM，崩潰時退回 v16 行為。
+
+代價與風險：
+- 重開機後 Shizuku 須重新啟動（無 root：Android 11+ 無線偵錯、Android 10 以下接電腦；
+  見 [Shizuku 設定說明](https://shizuku.rikka.app/guide/setup.html)）；助手冷啟動來不及會漏掉通話開頭。
+- 能否同時開 `MIC` 與 `VOICE_CALL`、`VOICE_CALL` 有沒有聲音、上下行能否分開，取決於機型音訊 HAL，
+  需首次「來源探測」並退回可用組合。
+- `VOICE_*` 音源無聲時可能不送資料 → 時間軸缺口，須以取樣數補零；scrcpy 建議 AAC 而非 Opus 即為此。
+  Android 11 另需 scrcpy 的前景 Activity 技巧。
+- VoIP 通話（LINE、WhatsApp）不屬於 `VOICE_CALL`，錄不到。
+- 通話錄音的合法性依地區而異；App 維持前景通知，不做隱藏。
+
+### 仍存在、未改（風險可控或屬平台限制）
+- 備份 `MAX_ATTEMPTS = 8`，供應者長期中斷後會放棄（避免無限喚醒耗電）。
+- `BLUETOOTH_SCAN` 已宣告但未於執行期請求。
+- Android 14 開機自啟可能在 `startForeground()` 階段被拒，`BootReceiver` 無法攔截。
+- 重新安裝後，Android 10+ 上先前以 MediaStore 發布的檔案可能不再出現在歷史列表
+  （檔案仍在 `Music/SurveillanceAudio`，可用檔案總管開啟）。
+- 起始錄音時剛好在通話中（罕見）首段可能未標記為 `CALL_`。
+
+### 本輪驗證
+- **編譯**：kotlinc 1.9.20＋android.jar(API 34)＋真實 `kotlinx-coroutines-core-jvm.jar`＋手寫 androidx／material／
+  work／NanoHTTPD 樁＋由 `res/` 產生的 `R.kt`：**31 個原始檔、零錯誤、200 個 class**。
+- **單元測試**（`verify/AllTests.kt`，純 JVM、不依賴 Android；不屬於 Gradle 建置）：
+  - `CircularPcmBuffer`：400 組隨機種子 × 1500 步與參考模型逐步比對（含容量 1／2／7、單次寫入超過容量、
+    `clear` 後取資料）；4 秒並行壓力（1 個寫入者、3 個讀取者、Bookmark 交接模擬，約 230 萬位元組、961 次交接），
+    驗證串流連續、無漏無重複、交接點等於寫入者位置。
+  - `sanitizeAacName`：位元組邊界（ASCII／中文／emoji）、非法字元、`.aac` 處理＋2 萬筆隨機輸入的不變式。
+  - `PcmLevel`／`SilenceDetector`：全零、底噪不誤判、門檻邊界、恢復後重新累計、間歇有聲、`reset`、並行。
+  - ADTS 標頭：13 種取樣率 × 單雙聲道 × 9 種影格長度＝234 組，逐欄位依規格解析。
+  - 結果：**約 88 萬項檢查、零失敗**。
+- **突變驗證**：故意改壞 8 處（`pendingSince` 上限、`snapshot` 起點、`copySince` 起點、交接 block 移出鎖外、
+  靜音門檻邊界、檔名上限、ADTS 末位元組、ADTS profile），測試全部抓到，確認測試不是空轉。
+- 測試與編譯皆在無 Android 執行環境下完成：**不能取代實機驗證**。

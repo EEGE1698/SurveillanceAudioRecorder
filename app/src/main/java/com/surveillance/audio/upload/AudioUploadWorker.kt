@@ -52,10 +52,20 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         }
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()
         val file = File(filePath)
-        if (!file.exists() || file.length() == 0L) return Result.success()
+        if (!file.exists() || file.length() == 0L) {
+            // 檔案已不在（被刪、被改名、或根本是空檔）：沒有東西可備份，帳本記錄也不必再留
+            RecordingLedger.forget(applicationContext, filePath)
+            return Result.success()
+        }
 
         val settings = SettingsManager(applicationContext)
-        if (!settings.cloudBackupEnabled) return Result.success()
+        if (!settings.cloudBackupEnabled) {
+            // 排入佇列之後使用者才關掉備份：這個檔案不會再被備份了。
+            // 必須放掉 backupPending，否則它永遠算「流程未走完」——
+            // 保留政策與清潔工都不敢動它，每個分段在暫存區多留一份副本，直到把儲存空間吃光。
+            finishStaging(file)
+            return Result.success()
+        }
 
         // WorkManager 的 UNMETERED 意思是「不計量網路」，不等於 WiFi——
         // 乙太網路、甚至被系統判定為不計量的行動網路都可能通過。
@@ -81,6 +91,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
 
         val folderUriStr = settings.backupFolderUri ?: run {
             Log.w(TAG, "尚未設定備份資料夾，略過：${file.name}")
+            finishStaging(file)      // 同上：不備份就要放掉旗標，否則暫存檔永遠清不掉
             return Result.success()
         }
 
@@ -144,10 +155,12 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 // 繼續 retry 只會反覆喚醒裝置浪費電量。
                 Log.e(TAG, "備份資料夾授權已失效，請重新選擇資料夾", e)
                 try { partFile?.delete() } catch (_: Exception) {}
+                finishStaging(file)  // 這個 Worker 已經 failure、不會再被重試，旗標不放掉就永遠卡住
                 Result.failure()
             } catch (e: IllegalArgumentException) {
                 Log.e(TAG, "備份目標 URI 無效，需重新設定", e)
                 try { partFile?.delete() } catch (_: Exception) {}
+                finishStaging(file)
                 Result.failure()
             } catch (e: Exception) {
                 Log.e(TAG, "備份失敗: ${file.name}", e)
@@ -203,20 +216,22 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             finishStaging(file)
             Result.success()
         } catch (e: SecurityException) {
-            Log.e(TAG, "缺少外部儲存寫入權限", e); Result.failure()
+            Log.e(TAG, "缺少外部儲存寫入權限", e)
+            finishStaging(file)
+            Result.failure()
         } catch (e: Exception) {
             Log.e(TAG, "備份失敗: ${file.name}", e); Result.retry()
         }
     }
 
     /**
-     * 備份完成後的暫存檔處置。
-     * 只有在呼叫端明確要求、且該檔不在「正在寫入」與「待發布」清單中時才刪除。
-     */
-    /**
-     * 備份完成後的處置：在帳本標記 backup 階段結束，
+     * 備份階段結束後的處置：在帳本標記 backup 階段結束，
      * 再交給唯一的刪除者 StagingJanitor 判斷能否刪除
-     * （它會確認 recording / publish 階段也都結束）。
+     * （它會確認 recording / publish 階段也都結束，且目的地已有副本）。
+     *
+     * 「結束」不一定代表「成功備份」：備份被關閉、沒設定資料夾、授權失效、
+     * 檔案已消失時，同樣要呼叫它把 backupPending 放掉——
+     * 否則該檔會被永遠當成「流程未走完」而卡在暫存區。
      */
     private fun finishStaging(file: File) {
         RecordingLedger.markBackedUp(applicationContext, file.absolutePath)

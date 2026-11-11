@@ -65,7 +65,14 @@ data class RecordingEntry(
     /** 內容式來源（MediaStore／SAF）。檔案式為 null。 */
     val uri: Uri? = null,
     /** 檔案式來源。內容式為 null。 */
-    val file: File? = null
+    val file: File? = null,
+    /**
+     * 尚未發布到目的地、只存在於暫存區的檔案（列表上標示「待發布」）。
+     * 用欄位而非在檔名後面加字串辨識：舊版靠檔名含「（待發布）」判斷，
+     * 使用者若把檔案改名成含這幾個字，就永遠無法再改名；
+     * 而且刪除時也無從得知該去暫存區刪，而不是目的地。
+     */
+    val pending: Boolean = false
 ) {
     /** 供播放／分享使用的 Uri；檔案式會透過 FileProvider 轉換。 */
     fun playbackUri(context: Context): Uri = uri
@@ -76,18 +83,29 @@ data class RecordingEntry(
     val sizeMb: Double get() = sizeBytes / (1024.0 * 1024.0)
 }
 
+/** 含 .aac 的完整檔名上限（UTF-8 位元組）。Linux 檔名上限 255 位元組，留餘裕給系統自動加的「 (1)」。 */
+const val MAX_AAC_NAME_BYTES = 200
+
 /**
  * 清洗使用者輸入的檔名並補上 .aac。
- * 拒絕空字串、路徑分隔字元、換行與過長名稱（避免路徑穿越與檔案系統問題）。
+ * 拒絕空字串、路徑分隔字元、控制字元與過長名稱（避免路徑穿越與檔案系統問題）。
  * 回傳含 .aac 的安全檔名，非法則回 null。
+ *
+ * 長度以 UTF-8 **位元組**計，不是字元數：檔案系統限制的是位元組（255），
+ * 中文每字 3 位元組，舊版「120 個字元」的上限放行的 120 個中文字有 360 位元組，
+ * 必然在 renameTo 時失敗，使用者只會看到含糊的「更名失敗」。
  */
 fun sanitizeAacName(raw: String): String? {
     val t = raw.trim()
     if (t.isEmpty()) return null
-    val base = if (t.endsWith(".aac", ignoreCase = true)) t.dropLast(4) else t
-    if (base.isBlank() || base.length > 120) return null
+    val base = if (t.endsWith(".aac", ignoreCase = true)) t.dropLast(4).trimEnd() else t
+    if (base.isBlank()) return null
+    // 以「.」開頭會變成隱藏檔：MediaStore 與檔案總管都不列出，改完名檔案就從列表消失了
+    if (base.startsWith('.')) return null
     // 檔名不得含路徑分隔與控制字元；冒號、問號等在部分檔案系統也不合法
-    val illegal = charArrayOf('/', '\\', '\n', '\r', '\u0000', ':', '*', '?', '"', '<', '>', '|')
-    if (base.any { it in illegal }) return null
-    return "$base.aac"
+    val illegal = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+    if (base.any { it in illegal || it.isISOControl() }) return null
+    val name = "$base.aac"
+    if (name.toByteArray(Charsets.UTF_8).size > MAX_AAC_NAME_BYTES) return null
+    return name
 }
