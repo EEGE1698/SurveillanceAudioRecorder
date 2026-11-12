@@ -24,6 +24,7 @@ import com.surveillance.audio.callrec.PcmFormatConverter
 import com.surveillance.audio.callrec.ProbeJudge
 import com.surveillance.audio.callrec.SourcePlanner
 import com.surveillance.audio.storage.AppPrivateStore
+import com.surveillance.audio.storage.NameTemplate
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.storage.PendingPublisher
 import com.surveillance.audio.storage.PublishQueue
@@ -106,17 +107,21 @@ class ChunkedAudioRecorder(private val context: Context) {
     private val bookmarkBusy = AtomicBoolean(false)
 
     private val isRunning = AtomicBoolean(false)
-    private val cleanedUp = AtomicBoolean(false)
     /**
-     * Session 世代編號。每次 stop() 遞增。
+     * Session 生命週期：世代號、「同時只有一個 session」、每個 session 只收尾一次。
      *
      * 為什麼不用 Boolean：舊版用 stopRequested 旗標，
      * 但「檢查旗標」與「清除旗標」之間仍有窗口——
      * STOP 在那之間進來會被隨後的 `stopRequested.set(false)` 吃掉。
-     * 改用單調遞增的世代編號：start() 取號後，之後每一步都比對
-     * 自己的號是否仍是最新，過期就自我取消，不存在可被吃掉的旗標。
+     * 改用單調遞增的世代編號：要求啟動的當下取號（[ticket]），
+     * 之後每一步都比對自己的號是否仍是最新，過期就不啟動，不存在可被吃掉的旗標。
+     *
+     * 第二十輪：舊版在 start() 裡面才取號——stop 先到、排隊中的 start 後到時，
+     * 取到的已是遞增過的新號，錄音在服務停止之後才冒出來；
+     * 另外「停止→立刻再開始」時，舊 session 較晚執行的收尾會拆掉新 session。
+     * 這些規則集中在 [SessionLifecycle]（純 Kotlin、有壓力測試）。
      */
-    private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lifecycle = SessionLifecycle()
     @Volatile private var isPaused = false
     private var recordJob: Job? = null
     @Volatile private var commands: Channel<Cmd>? = null
@@ -141,6 +146,11 @@ class ChunkedAudioRecorder(private val context: Context) {
     private var sessBitrate = 128000
     private val sessChannels get() = if (sessMono) 1 else 2
     private val sessBytesPerSample get() = sessChannels * 2
+
+    // 檔名組成順序的快照（第二十輪）：和音訊參數一樣整個 session 固定，錄音中途改設定下次才生效。
+    private var sessNameOrder = NameTemplate.DEFAULT_ORDER
+    private var sessNameLabel = ""
+    private var sessNamePad = false
 
     /** 目前分段的檔名前綴：一般為 REC，通話期間切為 CALL（獨立音檔）。 */
     @Volatile private var segmentTag = "REC"
@@ -167,22 +177,68 @@ class ChunkedAudioRecorder(private val context: Context) {
         CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
 
     /**
+     * 要求啟動的當下（同步）取號；之後把號碼交給 [start]。
+     * 取號與真正啟動之間若有 [stop]，這個號碼就作廢，[start] 會拒絕。
+     */
+    fun ticket(): Int = lifecycle.ticket()
+
+    /**
+     * 等到上一個 session 完整收尾（資源都放掉了）。不可在主執行緒呼叫。
+     * @return false＝逾時，上一個 session 仍未收尾（此時 [start] 也會拒絕）。
+     */
+    fun awaitIdle(timeoutMs: Long): Boolean = lifecycle.awaitIdle(timeoutMs)
+
+    /**
      * 啟動錄音。
      *
-     * 競態說明：Service 是以 `CoroutineScope(IO).launch { start(...) }` 呼叫本方法，
-     * 若使用者在排程與實際執行之間按下停止，舊版會發生——
+     * 競態說明：Service 是在另一個執行緒呼叫本方法，
+     * 若使用者在「要求」與「實際執行」之間按下停止，舊版會發生——
      * stop() 看到 isRunning 仍為 false 直接 return，接著排隊中的 start() 才執行，
+     * 而它在方法內才取世代號、取到的已是 stop 遞增後的新號，
      * **結果是服務已停止、通知已消失，錄音卻在背景開始**。
-     * 因此 isRunning 在方法一進來就設為 true（stop() 便攔得到），
-     * 並在真正進入錄音迴圈前再確認一次是否已被要求停止。
+     * 現在由呼叫端在「要求」當下用 [ticket] 取號傳進來，並與 stop() 互斥地檢查：
+     * 號碼過期、或上一個 session 還沒收尾，一律拒絕（回傳 false，什麼都不動）。
+     *
+     * @param ticket [ticket] 取得的號碼；null＝不檢查過期（只給測試與舊呼叫端）。
+     * @return true＝已啟動；false＝被拒絕（過期或上一個 session 尚未收尾）。
      */
-    fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null) {
-        if (isRunning.getAndSet(true)) return
-        val myGen = generation.get()
+    fun start(baseDir: File, server: AudioStreamingServer? = null, routeManager: AudioRouteManager? = null,
+              ticket: Int? = null): Boolean = lifecycle.locked {
+        val sess = lifecycle.tryBegin(ticket)
+        if (sess == null) {
+            Log.w(TAG, "拒絕啟動：要求已過期（期間收到停止）或上一個錄音尚未收尾")
+            return@locked false
+        }
+        try {
+            isRunning.set(true)
+            startLocked(sess, baseDir, server, routeManager)
+            true
+        } catch (t: Throwable) {
+            // 啟動過程中丟例外：不能留下「存活中」的假 session，否則之後永遠無法再啟動
+            Log.e(TAG, "啟動例外，放棄本次錄音", t)
+            isRunning.set(false)
+            try { commands?.close() } catch (_: Throwable) {}
+            commands = null
+            try { scope.cancel() } catch (_: Throwable) {}
+            currentState = State.IDLE
+            RecordingStats.active = false
+            lifecycle.finish(sess)
+            throw t
+        }
+    }
+
+    private fun startLocked(sess: SessionLifecycle.Session, baseDir: File, server: AudioStreamingServer?, routeManager: AudioRouteManager?) {
+        val myGen = sess.gen
         // 參數快照：整個 session 固定，錄音中途改設定不影響本次
         sessSampleRate = settings.sampleRate
         sessMono = settings.isMono
         sessBitrate = settings.bitrate
+        // 檔名順序：讀不到一律退回預設（舊格式），不能影響錄音啟動
+        try {
+            sessNameOrder = settings.nameOrder; sessNameLabel = settings.nameLabel; sessNamePad = settings.nameSeqPad
+        } catch (_: Throwable) {
+            sessNameOrder = NameTemplate.DEFAULT_ORDER; sessNameLabel = ""; sessNamePad = false
+        }
         segmentTag = "REC"; inCall = false; silenceDetector.reset(); callSilenceWarned = false
         chainState = null; pendingInput.set(null); advanceRequested.set(false)
         chainOwnsRecord = false; acceptNotified = false; rawBuf = null; conv = null
@@ -193,7 +249,6 @@ class ChunkedAudioRecorder(private val context: Context) {
         RecordingStats.reset(sessSampleRate)
         RecordingStats.active = true
         isPaused = false
-        cleanedUp.set(false)
         bookmarkBusy.set(false)
         currentState = State.RECORDING
         recordingsDir = baseDir
@@ -224,7 +279,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         recordJob = scope.launch {
             try {
                 // 世代比對：若期間已有 stop() 進來，本次啟動即失效
-                if (myGen != generation.get() || !isRunning.get()) {
+                if (myGen != lifecycle.generation || !isRunning.get()) {
                     Log.w(TAG, "啟動已失效（期間收到停止要求），取消本次錄音")
                     isRunning.set(false)
                     return@launch
@@ -262,7 +317,7 @@ class ChunkedAudioRecorder(private val context: Context) {
 
                 baseFrameBytes = minBufferSize * 2
                 frameBuf = ByteArray(baseFrameBytes)
-                while (isRunning.get() && isActive && myGen == generation.get()) {
+                while (isRunning.get() && isActive && myGen == lifecycle.generation) {
                     // 通話來源鏈：套用「通話開始／結束」與「換下一個候選」。沒有通話時這裡不做任何事。
                     if (inputChangePending()) processInputChanges()
                     val buffer = frameBuf
@@ -381,7 +436,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                 Log.e(TAG, "錄音主迴圈異常", e)
                 broadcastError("錄音過程中斷: ${e.message}")
             } finally {
-                cleanupSafely()
+                cleanupSafely(sess)
             }
         }
         Log.d(TAG, "錄音已啟動")
@@ -755,8 +810,7 @@ class ChunkedAudioRecorder(private val context: Context) {
             onResult(null); return
         }
 
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val file = File(dir, "BOOKMARK_${timestamp}_${sessionTag}.aac")
+        val file = File(dir, segmentName("BOOKMARK", null))
         val channels = sessChannels
         val bytesPerSample = sessBytesPerSample
 
@@ -876,6 +930,22 @@ class ChunkedAudioRecorder(private val context: Context) {
         }
     }
 
+    /**
+     * 依本次 session 的檔名順序組出檔名（見 [NameTemplate]）。預設順序與舊版格式完全相同。
+     * 任何環節出錯都退回舊格式——錄音不能因為檔名組不出來而失敗。
+     * @param seq 段號；重點檔沒有段號，傳 null。
+     */
+    private fun segmentName(type: String, seq: Int?): String {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+        val date = timestamp.substringBefore('_')
+        val time = timestamp.substringAfter('_')
+        return try {
+            NameTemplate.format(sessNameOrder, sessNameLabel, sessNamePad, type, date, time, sessionTag, seq)
+        } catch (_: Throwable) {
+            NameTemplate.legacy(type, date, time, sessionTag, seq)
+        }
+    }
+
     /** 呼叫端必須已持有 rotateMutex。 */
     private suspend fun rotateEncoderInternal(allowWhilePaused: Boolean = false) {
         val dir = recordingsDir ?: return
@@ -883,8 +953,7 @@ class ChunkedAudioRecorder(private val context: Context) {
         // 若 pause 先取得鎖並關閉 encoder，這裡不再檢查就會又開一個檔案，
         // 產生一個暫停期間完全沒有資料、卻仍被排入上傳的空檔。
         if (!isRunning.get() || (isPaused && !allowWhilePaused)) return
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val newFile = File(dir, "${segmentTag}_${timestamp}_${sessionTag}_${chunkIndex}.aac")
+        val newFile = File(dir, segmentName(segmentTag, chunkIndex))
         val newEncoder = AacAudioEncoder(
             sampleRate = sessSampleRate,
             bitrate = sessBitrate,
@@ -947,17 +1016,24 @@ class ChunkedAudioRecorder(private val context: Context) {
     }
 
     fun stop() {
-        // 先遞增世代：即使 start() 還排在佇列中尚未執行，
-        // 它取到的號也已過期，進迴圈前會自我取消。
-        generation.incrementAndGet()
-        if (!isRunning.getAndSet(false)) return
-        currentState = State.IDLE
-        isPaused = false
-        try { audioRecord?.stop() } catch (_: Exception) {}
-        // 非阻塞：等錄音協程自然結束後清理
-        scope.launch {
-            try { recordJob?.join() } catch (_: Exception) {}
-            cleanupSafely()
+        // 與 start() 互斥：start() 檢查號碼、設定欄位的整段臨界區不會和這裡交錯。
+        lifecycle.locked {
+            // 先作廢世代：還沒執行的 start 手上的號碼從此過期，會被拒絕。
+            val sess = lifecycle.requestStop()
+            if (!isRunning.getAndSet(false)) return@locked
+            currentState = State.IDLE
+            isPaused = false
+            try { audioRecord?.stop() } catch (_: Exception) {}
+            // 非阻塞：等錄音協程自然結束後清理。
+            // 現在就把要等的工作與要收尾的 session 抓在手上——協程稍後才跑，
+            // 到時共用欄位可能已經指向別的 session。
+            if (sess != null) {
+                val job = recordJob
+                scope.launch {
+                    try { job?.join() } catch (_: Exception) {}
+                    cleanupSafely(sess)
+                }
+            }
         }
     }
 
@@ -966,13 +1042,18 @@ class ChunkedAudioRecorder(private val context: Context) {
      * 可能與 pause、resume、rotate、Bookmark 收尾同時執行，造成重複關閉或漏排上傳。
      * 以 NonCancellable 包住：在已被取消的協程 finally 中也要完整跑完。
      */
-    private suspend fun cleanupSafely() = withContext(NonCancellable) {
-        rotateMutex.withLock { cleanupLocked() }
+    private suspend fun cleanupSafely(sess: SessionLifecycle.Session) = withContext(NonCancellable) {
+        rotateMutex.withLock { cleanupLocked(sess) }
     }
 
-    /** 呼叫端必須持有 rotateMutex。 */
-    private fun cleanupLocked() {
-        if (!cleanedUp.compareAndSet(false, true)) return
+    /**
+     * 呼叫端必須持有 rotateMutex。
+     * 收尾權杖綁在 session 上：每個 session 只收尾一次，而且不會因為新 session 啟動而再通過一次。
+     * 新 session 要等這裡的 finally 跑完（[SessionLifecycle.finish]）才能開始，
+     * 所以下面讀寫的共用欄位此刻一定屬於 [sess] 自己。
+     */
+    private fun cleanupLocked(sess: SessionLifecycle.Session) {
+        if (!sess.claimCleanup()) return
         commands?.close()
         commands = null
         try {
@@ -1008,8 +1089,14 @@ class ChunkedAudioRecorder(private val context: Context) {
             RecordingStats.active = false
             RecordingStats.inCall = false
             RecordingStats.level = 0f
+            // 錄音協程自己因錯誤結束（讀取持續失敗等）時沒有人呼叫 stop()，isRunning 仍是 true；
+            // 不重置的話，之後的 start() 會被當成「已在錄音」。
+            isRunning.set(false)
+            currentState = State.IDLE
             scope.cancel()
             Log.d(TAG, "資源釋放完成")
+            // 最後一步：放行下一個 session（等著的 start 此刻才可以開始）
+            lifecycle.finish(sess)
         }
     }
 

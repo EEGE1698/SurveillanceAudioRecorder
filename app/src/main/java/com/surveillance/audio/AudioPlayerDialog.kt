@@ -129,7 +129,7 @@ class AudioPlayerDialog(
 
     private fun setPlayingUi(playing: Boolean) {
         btnPlayPause.text = if (playing) "暫停" else "播放"
-        btnPlayPause.setIconResource(if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+        btnPlayPause.setIconResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
     }
 
     private fun release() {

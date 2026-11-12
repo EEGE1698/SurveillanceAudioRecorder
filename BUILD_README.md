@@ -103,6 +103,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 8. **CircularPcmBuffer 殘留 `copyOfRange()`**：號稱零拷貝卻仍配置臨時陣列。改為 `dumpTo()`
    以 `(buffer, offset, length, pts)` 回呼，真正零配置；並補上執行緒鎖，避免 dump 時被覆寫。
 9. **缺 `BLUETOOTH_SCAN` 權限**：Android 12+ 列舉藍牙輸入裝置需要，已補上（`neverForLocation`）。
+   （第二十輪更正：本 App 不掃描藍牙，只用已連線的耳機，這個宣告沒有任何程式碼用到，已移除，只保留 `BLUETOOTH_CONNECT`。）
 10. **`InterruptReceiver` 動作字串對不上**：manifest 用 `PHONE_STATE`，程式用 `TelephonyManager`
     常數，且 `onStartCommand` 沒有處理 `ACTION_INTERRUPT` 分支 → 中斷指令被忽略。兩處都修好。
 11. **`Uri.fromFile()` 播放會拋 `FileUriExposedException`**：改用已註冊的 `FileProvider`。
@@ -996,6 +997,7 @@ STOP 在那之間進來會被隨後的 `set(false)` 吃掉。
 - 雲端備份預設開啟但未選資料夾時會靜默略過（SAF 路徑）；可於設定選資料夾。
 - `BLUETOOTH_SCAN` 已宣告但未於執行期請求；`allowBackup=true`；無 `QUICKBOOT_POWERON`。
 - Android 14 開機自啟可能在 `startForeground()` 階段被拒，`BootReceiver` 無法攔截。
+  （以上四項已過時：`allowBackup` 早已是 false；`BLUETOOTH_SCAN` 已移除、`QUICKBOOT_POWERON` 已加入、開機啟動失敗會發通知——見第二十輪。）
 - 備份 `MAX_ATTEMPTS=8`，供應者長期中斷後會放棄（避免無限喚醒耗電）。
 - `paddingHorizontal`／`layout_marginVertical` 在 API 19~25 無效（純外觀）。
 - 起始錄音時剛好在通話中（罕見）首段可能未標記為 CALL。
@@ -1106,6 +1108,7 @@ OFFHOOK → 服務請助手開 `MIC`＋`VOICE_CALL`（AIDL，經 Shizuku 綁定�
 - 備份 `MAX_ATTEMPTS = 8`，供應者長期中斷後會放棄（避免無限喚醒耗電）。
 - `BLUETOOTH_SCAN` 已宣告但未於執行期請求。
 - Android 14 開機自啟可能在 `startForeground()` 階段被拒，`BootReceiver` 無法攔截。
+  （這兩項已在第二十輪處理：宣告已移除；開機啟動失敗會發出「請手動開啟錄音」的通知。）
 - 重新安裝後，Android 10+ 上先前以 MediaStore 發布的檔案可能不再出現在歷史列表
   （檔案仍在 `Music/SurveillanceAudio`，可用檔案總管開啟）。
 - 起始錄音時剛好在通話中（罕見）首段可能未標記為 `CALL_`。（第十八輪已解除：錄音器就緒後接續進行中的通話。）
@@ -1205,8 +1208,9 @@ Shizuku 不需要 root、不需要重置手機：Android 11 以上用「開發�
 
 ### 已知限制（如實）
 
-1. **從未在真機執行**。所有 Android／Shizuku 路徑只編譯、未執行；`CallController`（總指揮）與服務掛鉤
-   因依賴 `Handler`／Binder，無法在 JVM 模擬，只做了逐行複查（發現並修掉 3 個問題，見下）。
+1. **從未在真機執行**。所有 Android／Shizuku 路徑只編譯、未在真機執行。第十八輪時 `CallController`（總指揮）與 helper 路徑
+   只做了逐行複查（發現並修掉 3 個問題，見下）；**第十九輪起已用替身在 JVM 上實際執行**（見〈第十九輪〉），
+   但替身不是真機。
 2. **能不能錄到對方由機型的音訊 HAL 決定**：`VOICE_CALL` 有沒有聲音、能否與麥克風同時開、
    上下行能否分開，各機型不同。程式會逐一探測並退回可用組合，但無法保證每支手機都有「雙方」。
 3. **第一通電話（或學習紀錄七天到期後）可能漏掉開頭**：探測期間只開著被測的那條通道，
@@ -1256,5 +1260,313 @@ Shizuku 不需要 root、不需要重置手機：Android 11 以上用「開發�
   離開通話區段、停止後不再交付等），**94 個中 93 個被抓到**；剩下 1 個
   （把來源鏈傳給 `windowMs` 的「學習旗標」從 `learnedFirst && index == 0` 改成 `learnedFirst`）
   經推理為等價變異——`windowMs` 內部本來就再檢查一次 `index == 0`。
-- **沒有被測試涵蓋**：`CallController`、`AudioRecorderService` 的通話掛鉤、設定／歷史／主畫面 UI、
-  `CallCaptureService`（shell 端）、`ShizukuBridge`。它們只經過編譯與逐行複查，**必須靠實機驗證**。
+- **沒有被單元測試涵蓋**：`CallController`、`AudioRecorderService` 的通話掛鉤、設定／歷史／主畫面 UI、
+  `CallCaptureService`（shell 端）、`ShizukuBridge`。第十八輪時它們只經過編譯與逐行複查；
+  其中 `CallController` 與 `CallCaptureService` 在第十九輪已有替身實跑（見〈第十九輪〉），其餘仍**必須靠實機驗證**。
+
+---
+
+## 第十九輪：重新測試（只做前幾輪沒做過的檢查）
+
+### 結果
+
+這一輪**沒有重跑舊測試**，而是補了五類新檢查，抓到並修掉 **3 個實際問題**，另加固 2 處；修完後全部測試重跑通過。
+**仍然沒有在真機上跑過。** 但「只編譯、沒執行」的範圍小了很多：`CallController`（通話總指揮）與 App↔helper 的整條路，
+現在都在 JVM 上以替身**實際執行**過。仍沒碰到的是：真正的 Android 框架、Shizuku、scrcpy-server、音訊 HAL、MediaCodec 與畫面。
+
+| # | 檢查 | 做法 | 結果 |
+|---|---|---|---|
+| ① | Android 4.4（API 19）相容 | 掃描編譯後位元碼裡每個平台參照，對照 API 19 的 android.jar | 5,569 個參照；API 19 沒有的 36 組（58 處使用）全數查過；**抓到 1 個**（診斷報告） |
+| ② | 資源／主題／Manifest 對照 | 25 個 XML、57 種資源參照、9 組清單陣列、9 個元件、40 個 `R.id` | 0 個問題；另依 Material 的規則**加固 1 處**（按鈕） |
+| ③ | `CallController` 實跑 | 真的狀態機、執行緒與計時（真實時間）；替身：Android 框架、錄音器、編碼器、helper、Shizuku、儲存層 | 1,040 項檢查全過（36 個情境＋6 組隨機操作；第十九輪的 24 個情境，加上第二十輪為補測試缺口與新的安全接線而加的 12 個）；**抓到 1 個**（連續兩通電話） |
+| ④ | 隨機／多執行緒壓力 | `verify/FuzzTests.kt` | 721,407 項、0 失敗 |
+| ⑤ | helper 全路徑實跑 | 真的 `HelperClient`＋`CallCaptureService`＋子程序＋socket 串流；替身：Binder／Parcel、LocalSocket、app_process | 第十九輪 11 個情境＋shutdown；第二十輪又補 6 個情境（w1b 握手前拒絕與主人鎖定、w1c 套件比對、w2b 安裝來源與自我修復、w2c APK 路徑限制、w14 對端 uid、w15 卡住的子程序），現共 218 項檢查＋3 個 shutdown 模式全過；**抓到 1 個**（helper 出錯時原因遺失／誤判） |
+
+這些測試本身也被「故意改壞」驗證過鑑別力（改壞的程式必須被測試抓到）：
+
+| 測試 | 改壞處數 | 被抓到 | 其餘 |
+|---|---|---|---|
+| `FuzzTests` | 30 | 27 | 3 個等價變異（改了結果不變，無法也不需要被抓） |
+| helper 全路徑（⑤，第十九輪當時） | 18 | 17 | 1 個等價變異（安裝時有兩處重複設定「所有人可讀」，刪掉其中一處結果不變）。**第二十輪起 jar 改為只有擁有者可讀寫、檢查內容也變了，這組已重做，見第二十輪** |
+| `CallController` 模擬（③） | 41 | 40 | 1 個等價變異（通話開始時先取消閒置釋放的計時：計時到時本來就會檢查「通話中不處理」，通話結束時又會重排，拿掉不影響結果） |
+
+### 抓到並修掉的問題
+
+1. **helper 端出錯時，錯誤原因會遺失，還可能被誤判**（`CallCaptureService`）。
+   Android 的 `Parcel.writeException` 只支援少數例外型別（`SecurityException`、`IllegalArgumentException`、`IllegalStateException` 等）；
+   其他型別（包括一般的 `RuntimeException`）會「先寫出 0（＝沒有例外），再把例外丟出去」，結果回覆裡只剩一個 0。
+   舊程式的 catch-all 正好丟 `RuntimeException`，所以 helper 內部任何意外，App 端都會把這次呼叫當成「沒有例外」，再讀到全零的內容：
+   `hello` 會被誤判成「輔助程式版本不符」並解除綁定，`install`／`start` 變成**沒有原因說明**的失敗。
+   不會當機，也不會誤以為成功（全零剛好都被讀成失敗），但診斷報告裡會是空白或誤導的原因。
+   現在一律轉成 `IllegalStateException`（保留原訊息；`SecurityException` 原樣傳回），並先清掉回覆裡已經寫了一半的內容
+   （框架自己處理例外時也是這樣做）。這是讀程式發現、再用測試重現的：helper 全路徑測試的 w9、w11。
+2. **一通電話結束後 0.5 秒內又來電，新的一通不會被錄**（`CallController.handleCallBegin`）。
+   前一通有 0.5 秒收尾寬限期（等在途封包），期間再來的「通話開始」被當成重複事件丟掉。現在改成提前收掉舊的、接續新的
+   （例如掛斷後 0.5 秒內立刻回撥；實際會不會碰到取決於系統送來的通話狀態順序，所以只當成防呆）。情境 S19 重現並覆蓋。
+3. **Android 4.4 上「複製診斷報告」會失敗**（`CallRec.report`）。
+   `Build.SUPPORTED_ABIS` 是 API 21 才有的欄位，API 19 上讀它會丟 `NoSuchFieldError`——這是 `Error`，不是 `Exception`。
+   上層有 `catch (Throwable)`，所以**不會閃退**，但報告產不出來；4.4 手機正好最需要這份報告。
+   改成 API 21 以上讀 `SUPPORTED_ABIS`，以下讀 `CPU_ABI`／`CPU_ABI2`。
+
+加固（沒有已知的實際影響，但不再賭環境的行為）：
+
+- **版面按鈕改成明寫 `MaterialButton`**（`activity_main`、`activity_history`、`item_record`）。
+  `MaterialButtonToggleGroup` 只接受 `MaterialButton` 當子元件；原本寫成 `<Button>`，會不會被自動換成 `MaterialButton`
+  取決於主題的 view inflater，而本專案用的是 `.Bridge` 主題，這點沒有保證。若沒被換，子元件會被丟掉，`findViewById` 回傳 null，
+  啟動就會出事。**這項沒辦法在本環境驗證**（連不到 Google Maven 取得 Material 原始碼），是依該函式庫的文件行為判斷；
+  第一次實機啟動就能確認。`MainActivity` 的文字欄位同理改以平台的 `TextView` 宣告，不依賴 inflater 回傳哪個子類別。
+- **`Math.floorDiv`（API 24）改成自備的 `floorDivPos`**（`LaneMixer`）。
+  Android Gradle 外掛的 D8 通常會替 minSdk 19 補上這類方法，但這裡不去賭；兩者結果相同（有測試對照）。
+
+### 各類檢查做了什麼
+
+**① Android 4.4 相容稽核**（`verify/tools/run_audit.sh`）
+以 `-no-jdk` 編譯（`java.*` 一律由 android.jar 解析，與 Gradle 的綁定一致），再掃描所有 class 的位元碼：
+每個類別／方法／欄位／回傳型別的平台參照，是否存在於 API 19 的 android.jar。這類錯誤到舊手機上才會變成
+`NoSuchMethodError`／`NoClassDefFoundError`，編譯器抓不到。API 19 沒有的 36 組、共 58 處使用，分類如下：
+
+- 38 處：同一個方法內有 `SDK_INT`／`Compat.has*` 判斷。
+- 6 處：匿名類別與 lambda（`AudioDeviceCallback`、`TelephonyCallback`、API 31 的監聽），只在有保護的外層方法裡建立。
+- 10 處：Kotlin 資料類別自動產生的 `hashCode()`，會呼叫 `Boolean`／`Integer`／`Long` 的 `hashCode(基本型別)`（API 24 才有）。
+  D8 在 minSdk < 24 時會改寫這類呼叫，是 Kotlin 與 Android Gradle 外掛的標準行為，不是本專案的程式碼。
+- 3 處：保護寫在別處、工具看不見——`MediaCodec.getInputBuffer`／`getOutputBuffer`（旗標 `legacyBuffers = !Compat.hasIndexedCodecBuffers`）；
+  `CustomFolderStore`（`StoreFactory` 只在 `Compat.hasStorageAccessFramework` 時才建立它）。已逐一讀過程式確認。
+- 1 處：樁造成的假警報（樁把 `MaterialToolbar` 寫成繼承平台的 `android.widget.Toolbar`；真正的 Material 函式庫繼承 appcompat 的 `Toolbar`）。
+
+沒有保護的 11 處（上面的 hashCode、後兩項、假警報）都寫在 `verify/tools/api19_baseline.txt`（逐項註明理由）；
+之後出現清單以外的無保護參照，`run_audit.sh` 會失敗。
+限制：只看得到「API 層級」的問題，看不到同名方法在舊版行為不同、反射呼叫，也看不到 `values-v21` 這類資源差異的實際效果。
+
+**② 資源／Manifest／版面對照**（`verify/tools/resaudit.py`，同在 `run_audit.sh` 內）
+XML 格式、資源參照（`@string`、`@color`、`?attr`、`@style` 等）是否都有定義、`ListPreference` 的 entries／values 是否成對且數量一致、
+Manifest 宣告的元件類別是否存在、`findViewById(R.id.x)` 的 id 是否真的在對應版面。腳本另外列出需要在函式庫裡存在的
+style parent、`app:` 屬性與元件，供人工核對（按鈕的加固就是這樣來的）。
+
+**③ `CallController` 實跑**（`verify/tools/run_sim.sh` 的 A）
+真的 `CallController`、探測判定、來源規劃、學習、防當機、混音管線都在跑；替身只在邊界（Android 框架、錄音器、編碼器、helper、Shizuku、儲存層）。
+時間是真實時間（沒有快轉），最長的情境約 67 秒。第十九輪的 24 個情境（第二十輪又補了 12 個，見該節）：
+
+響鈴預熱與閒置釋放、各方案逐一淘汰（`h:call` → `h:down+mic` → … → `h:mic`）、Android 11 鎖屏（重試、途中放棄、一直鎖著）、
+Shizuku 各種狀態（只對使用者能處理的狀態發通知）、各版本的來源鏈（含 4.4）、學習與鎖定、整通無聲（靜音檔被刪）、
+helper 連續失敗後暫停、通話中 helper 斷線、綁定逾時（控制器執行緒被擋 4 秒，期間的事件須排隊且順序正確）、
+分段輪替、編碼器失效、過期工作階段／畸形封包／極端時間戳（從另一條執行緒模擬 Binder 執行緒）、重複／亂序的生命週期呼叫、
+網路電話與「電話打斷網路電話」、簡易模式（暫停中／關閉／保護暫停）、錄音服務在通話中被停止、連續兩通電話、Binder 執行緒卡住後補送。
+另有 6 組隨機操作（各約 45 秒，同時亂丟響鈴／接聽／掛斷、helper 事件、狀態切換、畸形封包、設定變更），最後檢查不變式：
+通話狀態歸零、防當機「處理中」標記清除、沒有殘留的 helper 工作階段、環境錄音的切標與恢復成對、檔案與附註與帳本一致。
+
+**④ 隨機／多執行緒壓力**（`verify/FuzzTests.kt`，由 `run_tests.sh` 執行）
+串流解析（任意切割、旗標位元）、混音管線、時間軸（缺口與倒退的門檻邊界、離譜 PTS 的對照模型、半個取樣的取整）、附註編解碼、
+防當機（對照模型，含邊界）、學習紀錄、來源鏈狀態機、格式轉換、`DiagLog`（多執行緒）、`LaneRunner`（隨機與腳本化）。固定亂數種子，可重現。
+
+**⑤ helper 全路徑**（`verify/tools/run_sim.sh` 的 B）
+把「App 與 shell 端 helper 兩個程序」放進同一個 JVM（第二十輪的改動：假 APK 改放在 `/data/app/…` 底下，jar 權限改驗 0600，並以 `umask 022` 執行；見該節）：真的 `HelperClient`、`CallCaptureService`（安裝 jar、啟動子程序、死亡處理）、
+`LaneRunner`、串流解析、PCM 轉換、`RealEnv` 的 `ProcessBuilder` 與 socket 連線；替身是 Binder／Parcel（記型別、重現真實的
+`writeException` 行為）、LocalSocket（對應到 Unix socket 檔）、假的 `app_process`（Python 腳本，照 scrcpy-server 的參數與串流格式回應）。
+第十九輪的 11 個情境（第二十輪又補了 w1b、w1c、w2b、w2c、w14、w15 共 6 個，並擴充 w4、w12 與 shutdown 的檢查）：
+
+- w1 握手與呼叫端 uid 檢查；w2 安裝 jar（來源 APK／assets、雜湊、竄改、既有檔案、權限）；w3 `start` 的參數檢查（不認得的來源名稱、沒有通道）；
+- w4 完整工作階段（三條通道，逐取樣比對：沒漏、沒重複、沒亂序、立體聲轉單聲道正確；`stop` 後子程序清乾淨）；
+- w5 各種失敗（停用、設定錯誤、程序提前死亡、串流結束）；w6 新工作階段取代舊的、過期的 `stop` 不誤殺新的；
+- w7 App 死亡後 helper 自己清乾淨、App 重啟可再連上；w8 sink 交易失敗只丟資料、sink 死亡才結束；
+- w9／w11 helper 端例外必須讓客戶端看見（含「回覆寫到一半才失敗」的故障注入）；
+- w10 衛生檢查（每個 `Parcel` 都歸還、沒有型別不符或讀過頭——真實 Parcel 讀過頭只回 0／null、不報錯，是最難發現的錯誤——、沒有被框架吞掉的例外、沒有殘留子程序）；
+- shutdown：`T_DESTROY` 會結束程序且子程序清乾淨（要單獨一個 JVM 跑，會呼叫 `System.exit`）。
+
+### 怎麼重跑
+
+```
+export KOTLINC=… ANDROID_JAR=…(API 34) COROUTINES_JAR=… KOTLIN_STDLIB=…
+verify/tools/run_tests.sh                       # 整包編譯＋ AllTests／CallRecTests／FuzzTests
+verify/tools/run_sim.sh                         # 模擬 A（CallController）＋ B（helper 全路徑），約 12 分鐘
+ANDROID19_JAR=…(API 19) verify/tools/run_audit.sh   # API 19 相容與資源稽核
+```
+
+需求：JDK 17 以上、Python 3、kotlinc 1.9.x；模擬 B 需要能寫入 `/data/local/tmp`（helper 的 jar 安裝路徑是固定的）
+（**第二十輪更正**：還需要能建立 `/data/app/…`，通常要 root；沒有權限會印出 SKIP 並以結束碼 77 略過，不算失敗；
+`run_sim.sh` 原本以 `umask 077` 執行 B，現改為 `022`——077 時檔案預設就是 0600，「權限必須收緊」的檢查形同虛設）。三個腳本互不相依，但不要同時跑（共用 `/data/local/tmp` 與 socket）。
+
+### 這輪的限制（如實）
+
+- 替身不是真機。Binder／Parcel 的替身是依 AOSP 原始碼與文件行為寫的（`verify/sim/shadowB/android_os/Binder.kt` 開頭列出模擬了哪些行為），
+  真正的 Binder 還有交易大小上限、執行緒池、SELinux 等這裡沒有的因素。
+- 假的 `app_process` 只照 scrcpy-server 5.0.1 的參數與串流格式回應；真正的 scrcpy-server 在各機型上會不會出聲、能不能同時開多條通道，仍由音訊 HAL 決定。
+- `CallController` 的替身錄音器與編碼器不會真的編 AAC；檔案內容（取樣、長度、靜音）有檢查，AAC 編碼本身沒有。
+- 模擬 A、B 是真實時間，在很慢或很忙的機器上，個別時間門檻可能偶發失敗；重跑一次若通過，通常是這個原因，但請看失敗訊息確認。
+- 仍然**沒有被測試涵蓋**：真正的 Android 框架行為、Shizuku、scrcpy-server 本身、音訊 HAL、`MediaCodec`、畫面（設定／歷史／主畫面）、
+  `AudioRecorderService` 與 `ChunkedAudioRecorder` 的通話掛鉤、`ShizukuBridge`、真正的 Gradle 建置。它們只經過編譯與逐行複查，**必須靠實機驗證**。
+
+---
+
+## 第二十輪：兩份外部審查、黑色介面優化、列表改名與檔名順序（v20）
+
+### 結果
+
+做了三件事：兩份外部審查逐項對照程式碼處理、介面優化（維持黑色系）、錄音列表改名與檔名順序。
+
+- **第一份審查**（錄音生命週期、雲端備份記帳）：問題都能在舊版重現，已修；修法有測試，測試本身也用改壞驗證過。
+- **第二份審查**（對 v18 的 19 項）：**7 項屬實、已修**；2 項在前面的修正裡早就處理；1 項判斷有誤；
+  5 項部分成立（修掉能修的，其餘是取捨，原因寫在下面）；3 項是已承認的平台限制；1 項（「沒測過」）部分屬實。
+  審查者只列「程式裡對得上」的問題，我也照這個標準逐項對過程式碼，沒有因為是審查意見就照收。
+- **介面**：維持黑色系；26 組文字／底色搭配的對比度全數合格（含原本只有約 2.3～2.5:1 的對話框按鈕）。
+  返回鍵與原有功能保留。
+- **改名與順序**：列表每一列有看得見的改名鈕、輸入時就說明哪裡不行；新錄音的檔名組成順序可自訂；列表有 6 種排序。
+  預設設定產生的檔名與舊版逐字相同。
+- **驗證**：新增的邏輯都抽成純函式，在 JVM 上實際執行測試，並故意改壞程式確認測試抓得到（細節在「驗證」）。
+- **仍然沒有在真機上跑過。** 這一輪沒有改變這個事實，限制見最後一節。
+
+### 一、第一份審查：生命週期與雲端備份
+
+1. **「開始→立刻停止」：服務已經停了，錄音卻在背景冒出來。**
+   舊版在 `start()` 裡面才取世代號；`stop()` 先到時，排隊中的 `start()` 取到的是遞增後的新號，於是照常啟動。
+   現在由 `SessionLifecycle` 在「要求啟動」的當下取號，期間只要有 `stop` 號碼就作廢，`tryBegin` 一律拒絕。
+2. **「停止→立刻再開始」：畫面顯示錄音中，實際什麼都沒錄。**
+   舊 session 較晚執行的收尾，會拆掉新 session 剛建好的編碼器、命令通道與協程範圍。
+   現在同一時間最多一個 session（上一個完整收尾後才能開下一個），而且收尾權杖綁在 session 物件上，每個 session 只收尾一次。
+3. **雲端備份：「延後」燒光失敗額度，放棄時還把唯一的暫存檔刪了。**
+   舊版直接拿 WorkManager 的 `runAttemptCount` 當上限，連「沒有嘗試傳輸」的延後（非 WiFi、檔案還在錄製中）都算進去；
+   次數一到就放棄，並把檔案標成「已備份」、清掉暫存檔：雲端沒有副本、本機也沒了。
+   現在 `BackupRetryPolicy` 把**失敗**（真的寫了、沒成功；上限 8 次）與**延後**（沒嘗試；寬鬆上限 24 次，只為避免永遠定時喚醒）分開記。
+   放棄時改記成 `backupFailed`（`RecordingLedger.markBackupGaveUp`）：暫存檔保留 7 天，期間手動同步會把它重新排入
+   （`markBackupRetry`），成功才轉成已備份；過期才由 `StagingJanitor` 清掉。
+
+驗證：`LifecycleTests`（真的 `SessionLifecycle`，照服務的接線方式做多執行緒亂序壓力，並附「舊版接線」的負向對照，必須抓到違規）、
+`BackupTests`（真的帳本與清潔工）。
+
+### 二、第二份審查（v18）逐項對帳
+
+| # | 審查說法 | 對照結果 | 處理 |
+|---|---|---|---|
+| 1 | 通話音訊的抽象 socket 沒有對端身分檢查 | **屬實，已修** | 連上後讀對端 uid（`LocalSocket.getPeerCredentials`），與 helper 自己的 uid 不同就中止、不收任何資料（`PeerPolicy`）。scid 改用 `SecureRandom`，也不再寫進記錄 |
+| 2 | helper 的 Binder 在「有主人」之前不驗呼叫者 | **屬實，已修** | 沒有主人時只收 `HELLO`；要成為主人，uid 必須是一般 App（≥ 10000），且查得到套件名稱時必須是本 App；之後所有交易只認主人的 uid（`HelperAuth`） |
+| 3 | `T_DESTROY` 在 uid 檢查之前就結束程序 | **過時** | 前面的修正已經有身分檢查（helper 自己、系統層級 uid、已握手的 App）。這輪補強：查不到呼叫端（uid 為負）一律拒絕 |
+| 4 | Shizuku 授權＝把 `CAPTURE_AUDIO_OUTPUT` 交給本 App | **設計如此** | 這是「錄網路電話對方聲音」這個功能本身需要的能力；預設關閉，設定頁加了白話揭露。helper 只接受固定幾種來源名稱，不接受任意參數 |
+| 5 | shell 子程序可能變孤兒繼續收音 | **部分成立** | 直接啟動 `app_process`（沒有多包一層 `sh`）；停止時先 `destroy()`，最多等 300 ms 再 `destroyForcibly()`（API 26 以上，有版本判斷；helper 只會在 API 30 以上執行）。helper 本身被強制終止時沒有任何程式能收尾——這點無法在程式裡解決，此時靠 scrcpy-server 在連線關閉後自行結束（依其原始碼，未實測） |
+| 6 | jar 設成全域可讀、結束與解除安裝都不刪、驗證與開檔之間有空窗 | **部分成立** | 權限改成只有擁有者（在寫入內容**之前**就收緊）；helper 結束時刪除；每次 `start` 前檢查大小與 SHA-256，不符就重裝（`JarStore`）。解除安裝時若 helper 沒在執行，jar（約 717 KB）會留在 `/data/local/tmp`，只有 shell 身分讀得到。驗證到開檔之間的空窗仍在，能利用它的只有 shell／root，那已經等於擁有 helper 的全部權限 |
+| 7 | 即時串流明文、綁全部介面、token 在網址裡且顯示在主畫面 | **部分成立** | 仍綁全部介面（熱點、USB 網路共享、乙太網路要靠這樣才連得到），但現在只放行本機／區網／私有位址，其餘（例如行動網路上拿到的公開 IP）一律 403，而且這道檢查排在 token 檢查**之前**（`PrivateNet`）。主畫面的網址預設遮住 token（點一下顯示 15 秒、長按複製），回應加 `Referrer-Policy: no-referrer`。**明文 HTTP 仍是明文**：同一個區網內的人可以側錄；沒有加 TLS（自簽憑證需要每個播放器都信任，不適合「直接用瀏覽器或播放器開網址」的用法） |
+| 8 | FileProvider 多放了一整棵外部檔案樹 | **屬實，已修** | 拿掉 `external-files-path path="."`，只留 `recordings/`（兩處）與舊版 Android 的 `Music/SurveillanceAudio/`。附帶修掉一個舊問題：Android 4.4～9 上放在音樂資料夾的錄音，播放與分享原本會因為路徑對不上而失敗（讀程式確認，沒有在真機驗證） |
+| 9 | 無障礙服務的事件類型沒有釘死；Android 13 的「受限制設定」只說原因不說怎麼辦 | **判斷有誤** | 設定檔沒寫 `accessibilityEventTypes` 時，AOSP 的預設值是 0（不接收任何事件），不是「全部」；服務也沒有要求讀視窗內容。這幾項已由 `resaudit.py` 鎖住，之後有人誤加會被稽核擋下。Android 13 的「受限制設定」提示本來就有（設定頁說明與開啟失敗時的提示）；系統沒有任何 API 能告訴 App 是不是被它擋下，所以只能提示 |
+| 10 | 備份放棄被記成「已備份」 | **過時** | 已在第一份審查的修正處理（見上面第 3 點） |
+| 11 | 檔案不見時 Worker 回成功並忘記它 | **部分成立** | 檔案不見了，重試也不可能讓它回來，繼續重試只會空耗電，所以仍維持「結束並忘記」；加了一行警告記錄，logcat 看得到 |
+| 12 | 備份仍要求「電量不低」 | **屬實，已修** | 拿掉電量條件，備份只剩「WiFi」這個條件 |
+| 13 | `BLUETOOTH_SCAN` 有宣告、執行期從不請求 | **屬實，已修** | 移除宣告：本 App 不掃描藍牙，只把已連線的耳機當錄音來源，需要的是 `BLUETOOTH_CONNECT`（保留） |
+| 14 | 沒有 `QUICKBOOT_POWERON` | **屬實，已修** | `BootReceiver` 加上 `android.intent.action.QUICKBOOT_POWERON` 與 `com.htc.intent.action.QUICKBOOT_POWERON`（部分廠牌的快速開機只送這兩個）；判斷邏輯抽成 `BootActions` 並有測試 |
+| 15 | Android 14 開機自啟：`startForeground()` 失敗時沒有通知 | **屬實，已修** | 開機啟動的服務帶著 `EXTRA_FROM_BOOT`；`startForeground()` 被拒時同樣發出「請手動開啟錄音」的通知（原本這條路徑完全沒有提示，使用者不知道沒在錄） |
+| 16 | 第一次通話的探測窗口 | **已承認的限制** | 沒有改變（第十八輪限制第 3 點）：第一通（或學習紀錄七天到期後）探測期間只開著被測的那條通道，最多等 6 秒（來電）或 30 秒（撥出）才換方案，這段時間本機端也不在通話檔裡 |
+| 17 | Android 11 鎖定畫面時 shell 擷取會被拒絕 | **已承認的限制** | 平台行為，沒有改變（第十八輪限制第 5 點）；已有重試與備援 |
+| 18 | Android 10 的無障礙路徑只有本機端 | **已承認的限制** | 平台限制，沒有改變（第十八輪限制第 4 點） |
+| 19 | `CallController`、服務掛鉤、設定／歷史／主畫面沒被單元測試覆蓋，也沒在真機跑過 | **部分屬實** | `CallController` 從第十九輪起就在 JVM 上以替身實際執行（模擬 A，36 個情境、41 個改壞驗證）。`AudioRecorderService`／`ChunkedAudioRecorder` 的通話掛鉤、設定、歷史、主畫面確實沒有被執行過，只有編譯與逐行複查；Shizuku、scrcpy、音訊 HAL 也沒在真機跑過——這點屬實，見最後一節 |
+
+**修法的共同原則：查不到就維持舊行為，查得到而且明確不符才拒絕。** 檢查本身出錯（查不到套件、讀不到對端 uid）不可以讓正常的通話錄音失效，
+這是「新程式出錯不能影響原有功能」的具體做法；所有新增檢查都包在 try/catch 內，例外一律當成「查不到」。
+
+### 三、介面（維持黑色系）
+
+- **色票**：背景 `#0F0F0F`、卡片 `#1A1A1A`，卡片靠 1dp 細框分層，不靠陰影；文字分三階（主要 `#F2F2F2`、次要 `#B3B3B3`、第三階 `#8C8C8C`）；
+  青綠＝主要動作與選取狀態、紅＝錄音、琥珀＝提醒。原有色票名稱全部保留。
+- **對比度**：`verify/tools/contrast.py` 檢查 26 組實際用到的文字／底色搭配，一般文字 ≥ 4.5:1、大字與圖形 ≥ 3:1，**0 組不合格**。
+  原本對話框按鈕用 `purple_500`（`#6200EE`），在深色底上只有約 2.3～2.5:1，幾乎看不見；改成 `purple_200`，6.6～7.2:1。
+- **首頁**：狀態與儲存空間改成卡片；按鈕統一圓角與圖示（開始錄音紅色、暫停／停止、標記重點、錄音紀錄、進階設定）。
+- **錄音紀錄**：頂端工具列有返回鍵（箭頭，附「返回」說明文字；系統返回鍵同樣有效），右上角有「排序」與「重新整理」；
+  篩選分「全部／環境／通話」；每一列有類型標籤、檔名、**看得見的改名鈕（鉛筆）**、大小、日期，以及播放／分享／上傳；「⋮」選單有改名與刪除。
+- **設定**：工具列同樣有返回鍵；新增「錄音檔名」一區。
+- **按鈕與圖示**：17 個 `MaterialButton` 逐一掃描過，每個都明寫文字色（自己的或所用樣式的），有圖示的也明寫圖示色，不依賴主題預設；圖示全是向量圖。
+
+### 四、錄音改名與檔名順序
+
+「命名順序」我理解成「**新錄音的檔名裡，各個項目的先後**」，不是列表的排列順序。兩件事都做了：
+
+- **檔名順序**（進階設定 → 錄音檔名）：檔名由 6 個項目組成——類型（REC／CALL／BOOKMARK）、日期、時間、場次碼、段號、自訂名稱（選填，例如「辦公室」）。
+  畫面上用「上移／下移」調整，下面即時預覽實際檔名。可選「段號補零」（`_3` → `_003`，名稱排序時才不會 10 排在 2 前面）。
+  **預設順序 `TDHSN` 產生的檔名與舊版完全相同**（`REC_20261112_153000_ab12cd_3.aac`）；已存在的舊檔不會被動到。
+- **列表排序**（紀錄列表右上角）：最新／最舊／名稱 A→Z／名稱 Z→A／檔案大／檔案小。名稱用「自然排序」（`seg2` 排在 `seg10` 前面，不分大小寫）；每種模式都有確定的次要鍵，結果穩定。
+- **列表改名**：點鉛筆或「⋮」→ 改名。輸入的當下就用儲存層同一套規則檢查，並說清楚哪裡不行（空白、含非法字元、太長、以「.」開頭、含看不見的控制字元、同名——不分大小寫，因為 FAT／exFAT 與共用儲存空間本來就不分）；
+  只有通過才能按確定，通過時顯示「新檔名：…」。
+
+**錯誤不能影響原本功能**，具體做法：
+
+- 日期、時間、場次碼、段號、類型是**必備**項目，只能調順序、不能拿掉（它們合起來保證檔名不重複，「通話」分頁也靠類型辨識）；
+  損壞的設定值會被補成合法順序。
+- 自訂名稱經過清洗：不含路徑或非法字元、不含底線（底線是項目分隔符）、不會剛好等於 `REC`／`CALL`／`BOOKMARK`（否則會被誤判成別的類型）。
+- `NameTemplate.format` **永遠回傳合法檔名**：組出來的名稱若通不過檢查（太長等），退回舊版格式。呼叫端不需要處理失敗。
+- 設定頁的檔名項目初始化失敗，只會讓這一項沒反應；新版改名對話框失敗，退回簡易版；排序失敗，退回「修改時間由新到舊」。
+
+### 五、驗證
+
+| 測試 | 檢查數 | 內容 |
+|---|---|---|
+| `AllTests` | 846,543 | 環形緩衝、檔名清洗、靜音偵測、ADTS 標頭 |
+| `CallRecTests` | 3,109 | 通話錄音的純邏輯（串流解析、時間軸、混音、來源規劃、防當機、`LaneRunner`…） |
+| `FuzzTests` | 721,407 | 隨機／多執行緒壓力 |
+| `LifecycleTests` | 56 | 錄音 session 生命週期（含舊版接線的負向對照） |
+| `BackupTests` | 49 | 備份重試記帳、帳本、清潔工 |
+| `NamingTests` | 127 | 檔名順序、排序、改名規則、順序畫面的狀態模型、與舊版檔名逐字比對（5000 組隨機輸入） |
+| `SecurityTests` | 320 | helper 身分判斷、對端檢查、串流位址過濾、jar 安裝、`LaneRunner` 對端與收尾、開機動作、串流伺服器的檢查順序 |
+| 模擬 A（`CallController`） | 1,040 | 36 個情境＋6 組隨機操作 |
+| 模擬 B（helper 全路徑） | 218 | 18 個情境（這輪新增 6 個，見下）＋ 3 個 shutdown 模式（`T_DESTROY` 的三種呼叫身分；結束前還要確認子程序清乾淨、jar 已刪除） |
+
+另有：全專案編譯（零錯誤，393 個 class）、API 19 相容稽核與資源／Manifest 稽核（`run_audit.sh`，0 個新問題）、色彩對比（26 組，0 不合格）。
+
+`AllTests` 的檢查數每次跑都不一樣（這輪實測 846,543、849,713；第十八輪記的是 856,675）：並行緩衝那一段固定跑 4 秒，每完成一次 bookmark 交接就多驗一輪，完成幾次取決於機器當下忙不忙。`AllTests.kt` 這輪沒有改動，檢查數的差異不是測試內容變了；判斷標準是「失敗 0 項」，不是總數。
+
+**模擬 B 這輪補的情境**：單元測試只驗得了純函式；下面這些是「接線」——確認判斷真的接在 Binder 交易、檔案與子程序上。
+
+- **w1b**：握手前，連之後的合法主人送任何非 `HELLO` 的交易（含 `T_DESTROY`）都被拒，而且什麼都沒發生（沒裝出檔案、沒啟動子程序）；
+  root／system／shell 不能握手成為主人，被拒的握手不會留下主人；本 App 握手之後，其他任何身分（含 root）的任何交易都被拒。
+- **w1c**：套件比對（假的 `PackageManager`）：明確不是本 App 才拒絕（前綴、大小寫不同也算不是）；共用 uid 的套件裡有本 App 就放行；
+  `Context` 的套件名稱與固定名稱都接受；查不到、清單為空、`PackageManager` 丟例外一律放行。
+- **w2**（擴充）：jar 安裝後權限必須剛好是 0600（以 `umask 022` 執行，沒主動收緊就會是 0644）；沿用既有檔案時也要把被放寬的權限收回。
+- **w2b**：安裝來源順序（APK → 內建 assets）；APK 裡的 jar 被竄改時改用 assets；兩邊都壞就拒絕且不留檔案；
+  jar 被刪或被改（大小相同）時，`start` 前自己補回來，補不回來就明確回報、不啟動。
+- **w2c**：APK 路徑限制：放在 `/data/local/tmp`、含 `..`、符號連結跑到外面、副檔名不是 `.apk`、含 NUL、超過 512 字元，一律不開；同一個 APK 放在合規位置就能裝（確認拒絕是路徑造成的）。
+- **w4**（擴充）：scid 不出現在事件、日誌與 status 文字裡，三條通道的 scid 各不相同。
+- **w12**（擴充）：被拒的 `T_DESTROY` 不會動到 jar。
+- **w14**：對端 uid 與預期不同 → 該通道以 ERROR 中斷、沒有任何資料、子程序收乾淨；查不到對端（回 null、丟例外）→ 照常收音。
+- **w15**：子程序卡住、不理會 `SIGTERM`、連線斷了也不結束 → 停止（或被新工作階段取代）時 helper 升級成強制結束，3 秒內沒有殘留的收音程序。
+
+**改壞驗證**（故意改壞程式，測試必須失敗）：
+
+| 對象 | 改壞處數 | 被抓到 | 其餘 |
+|---|---|---|---|
+| 安全邏輯（`SecurityTests`） | 127 | 124 | 3 個等價變異（見下） |
+| 檔名順序／排序／改名（`NamingTests`） | 69 | 69 | — |
+| 生命週期（`LifecycleTests`） | 12 | 12 | — |
+| 雲端備份（`BackupTests`） | 26 | 26 | — |
+| `CallController` 模擬 | 41 | 40 | 1 個等價變異（通話開始時先取消閒置釋放的計時：計時到時本來就會檢查「通話中不處理」，通話結束時又會重排，拿掉不影響結果） |
+| helper 全路徑接線（模擬 B） | 45 | 44 | 1 個等價變異（見下） |
+
+其餘 4 個等價變異（安全邏輯 3 個、helper 接線 1 個，合計與 `CallController` 那 1 個共 5 個；改了結果不變，無法也不需要被抓）：
+`JarStore.isOk` 的「必須是一般檔案」判斷（目錄與不存在的檔案本來就會因大小不符或雜湊讀取失敗而被擋）；
+`PrivateNet.isAllowed` 開頭的空字串判斷（後面去掉斜線與括號之後還有同樣的一道）；
+`parseV6` 內嵌 IPv4 的冒號位置判斷（呼叫它之前已確定字串含冒號，分支走不到）；
+`JarStore.install` 在雜湊驗證通過後再收緊一次權限（`.part` 在寫入內容之前就已經收緊過，這一次是重複的保險）。
+
+改壞驗證這一輪還抓到**測試本身的缺口**，已補上：
+`CallController`（通話立刻結束時尾段沒沖出去、編碼器連續失效的重試節奏與上限、網路電話第一個方案不因靜音被拒絕、舊控制器收尾時不能蓋掉新通話的狀態——補在 S16、S25a、新的 S24c 與 S26c）；
+檔名（`isDefault` 沒比對順序、`describe` 沒被測）；`JarStore.install` 絕不丟例外（J15b）；
+模擬 B 的權限檢查原本以 `umask 077` 執行，檔案預設就是 0600，檢查形同虛設——改成 `umask 022`，並改驗「剛好 0600」與「沿用既有檔案時把被放寬的權限（含執行位元）收回」。
+
+### 怎麼重跑
+
+```
+export KOTLINC=… ANDROID_JAR=…(API 34) COROUTINES_JAR=… KOTLIN_STDLIB=…
+verify/tools/run_tests.sh      # 全專案編譯＋ 7 組單元測試（AllTests／CallRecTests／FuzzTests／LifecycleTests／BackupTests／NamingTests／SecurityTests），任一失敗結束碼為 1
+verify/tools/run_sim.sh        # 模擬 A＋B（真實時間，約 20 分鐘；B 需要能寫入 /data/local/tmp 與 /data/app，通常要 root，沒有權限會略過 B）
+ANDROID19_JAR=…(API 19) verify/tools/run_audit.sh
+python3 verify/tools/contrast.py
+```
+
+`run_tests.sh` 會自己編出測試用替身（`verify/sim/shadowC`：org.json 等；`shadowD`：記錄用的 NanoHTTPD）；
+`SecurityTests` 與 `BackupTests` 會讀專案原始碼與 `scrcpy-server.jar`，腳本已把專案根目錄傳進去。
+改壞驗證用的腳本寫死了這個環境的路徑，沒有放進專案；變異點與結果就是上面的表。
+
+### 這輪的限制（如實）
+
+- **沒有在真機上跑過。** 能做的是型別編譯、純邏輯測試、以替身執行的行為模擬。以下**從未被實際執行**：
+  畫面（版面、主題、`MaterialButtonToggleGroup`、選單、圖示都沒有 inflate 過）、`AudioRecorderService` 與 `ChunkedAudioRecorder` 的通話掛鉤、
+  設定／歷史／主畫面、`ShizukuBridge`、scrcpy-server、音訊 HAL、`MediaCodec`、FileProvider 的路徑比對、真正的 Gradle 建置。
+- helper 的身分檢查依賴 Binder 的 `getCallingUid`、`PackageManager` 與 `LocalSocket.getPeerCredentials` 在 shell 身分程序裡的真實行為，只在替身上驗證過；
+  Shizuku 傳給服務的 `Context` 是哪一種也不確定，所以「查不到套件名稱就放行」是刻意的。
+- NanoHTTPD 2.3.1 會以真實連線位址覆寫 `remote-addr` 標頭（所以 `X-Forwarded-For` 之類的偽造沒用），這點是讀原始碼確認的，測試用的是記錄型替身，不是真的伺服器。
+- 串流仍是明文 HTTP；jar 驗證到開檔之間的空窗仍在（只有 shell／root 能利用）；helper 被強制終止時無法收尾。
+- 色彩對比是用公式算出來的，不是在實機螢幕上看過；不同螢幕與省電模式下的實際觀感可能不同。
+- 模擬 A、B 是真實時間，在很慢或很忙的機器上個別時間門檻可能偶發失敗；重跑通過通常是這個原因，但請看失敗訊息確認。

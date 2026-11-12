@@ -22,10 +22,10 @@ import java.net.NetworkInterface
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var tvStatus: androidx.appcompat.widget.AppCompatTextView
-    private lateinit var tvStreamInfo: androidx.appcompat.widget.AppCompatTextView
-    private lateinit var tvStorageInfo: androidx.appcompat.widget.AppCompatTextView
-    private lateinit var tvRecMeter: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var tvStatus: android.widget.TextView
+    private lateinit var tvStreamInfo: android.widget.TextView
+    private lateinit var tvStorageInfo: android.widget.TextView
+    private lateinit var tvRecMeter: android.widget.TextView
     private lateinit var progressLevel: android.widget.ProgressBar
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     /** 錄音體感更新：每 400ms 讀一次 RecordingStats 重繪時間／分段／音量。 */
@@ -121,6 +121,10 @@ class MainActivity : AppCompatActivity() {
         btnHistory.setOnClickListener { startActivity(Intent(this, RecordHistoryActivity::class.java)) }
         btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         btnSync.setOnClickListener { syncAll() }
+        // 串流網址裡的 token 就是門鎖：預設只露出前 4 碼，避免被截圖、旁人瞄到。
+        // 點一下顯示 15 秒，長按複製完整網址（要貼到別台裝置的播放器，複製也比照著打方便）。
+        tvStreamInfo.setOnClickListener { revealStreamUrl() }
+        tvStreamInfo.setOnLongClickListener { copyStreamUrl() }
 
         toggleSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
@@ -195,11 +199,11 @@ class MainActivity : AppCompatActivity() {
             btnStart.visibility = MaterialButton.GONE; btnPause.visibility = MaterialButton.VISIBLE; btnStop.visibility = MaterialButton.VISIBLE; btnBookmark.isEnabled = true
             if (isPaused) {
                 tvStatus.text = "已暫停"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.purple_200))
-                btnPause.text = "繼續"; btnPause.setIconResource(android.R.drawable.ic_media_play)
+                btnPause.text = "繼續"; btnPause.setIconResource(R.drawable.ic_play)
                 tvStreamInfo.text = "串流：暫停中"
             } else {
                 tvStatus.text = "錄音中"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.red))
-                btnPause.text = "暫停"; btnPause.setIconResource(android.R.drawable.ic_media_pause)
+                btnPause.text = "暫停"; btnPause.setIconResource(R.drawable.ic_pause)
                 tvStreamInfo.text = buildStreamInfo()
             }
             // 錄音體感：顯示即時計時／分段／音量，並啟動 400ms 更新
@@ -268,12 +272,61 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** 串流狀態文字：未啟用時明確告知，啟用時附上含 token 的完整網址。 */
+    /** 顯示完整串流網址到這個時間點（SystemClock.elapsedRealtime）為止；0＝遮蔽。 */
+    private var streamRevealUntil = 0L
+    private val hideStreamUrl = Runnable {
+        try { streamRevealUntil = 0L; refreshStreamText() } catch (_: Throwable) {}
+    }
+
+    /** 完整串流網址；串流沒啟用或還沒產生 token 回 null。 */
+    private fun streamUrl(): String? {
+        if (!settingsManager.streamingEnabled) return null
+        val token = settingsManager.streamingToken ?: return null
+        return "http://${getLocalIpAddress()}:${settingsManager.streamingPort}/live.aac?token=$token"
+    }
+
+    /**
+     * 串流狀態文字：未啟用時明確告知，啟用時附上網址。
+     * token 預設遮住（只露出前 4 碼），點一下才顯示完整網址；遮蔽只影響畫面，伺服器與 token 本身不變。
+     */
     private fun buildStreamInfo(): String {
         if (!settingsManager.streamingEnabled) return "串流：未啟用（可於進階設定開啟）"
         val token = settingsManager.streamingToken
             ?: return "串流：啟動中..."
-        return "區網串流：http://${getLocalIpAddress()}:${settingsManager.streamingPort}/live.aac?token=$token"
+        val base = "http://${getLocalIpAddress()}:${settingsManager.streamingPort}/live.aac?token="
+        return if (android.os.SystemClock.elapsedRealtime() < streamRevealUntil) "區網串流：$base$token"
+        else "區網串流：$base${token.take(4)}••••\n（點一下顯示完整網址，長按複製）"
+    }
+
+    private fun refreshStreamText() {
+        if (isRecording && !isPaused) tvStreamInfo.text = buildStreamInfo()
+    }
+
+    private fun revealStreamUrl() {
+        try {
+            if (streamUrl() == null) return
+            streamRevealUntil = android.os.SystemClock.elapsedRealtime() + STREAM_REVEAL_MS
+            refreshStreamText()
+            uiHandler.removeCallbacks(hideStreamUrl)
+            uiHandler.postDelayed(hideStreamUrl, STREAM_REVEAL_MS + 50)
+        } catch (_: Throwable) {}
+    }
+
+    /** 長按：把完整網址放進剪貼簿。Android 13 起標成敏感內容，剪貼簿預覽不會顯示它。 */
+    private fun copyStreamUrl(): Boolean {
+        val url = try { streamUrl() } catch (_: Throwable) { null } ?: return false
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            val clip = android.content.ClipData.newPlainText("串流網址", url)
+            if (Build.VERSION.SDK_INT >= 33) {
+                clip.description.extras = android.os.PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+            cm.setPrimaryClip(clip)
+            Toast.makeText(this, "已複製串流網址", Toast.LENGTH_SHORT).show()
+            true
+        } catch (_: Throwable) { false }
     }
 
     /**
@@ -356,6 +409,8 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         stopMeter()
+        uiHandler.removeCallbacks(hideStreamUrl)
+        streamRevealUntil = 0L          // 離開畫面就再遮起來
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
     }
 
@@ -381,5 +436,10 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private companion object {
+        /** 點一下顯示完整串流網址的時間。 */
+        const val STREAM_REVEAL_MS = 15_000L
     }
 }

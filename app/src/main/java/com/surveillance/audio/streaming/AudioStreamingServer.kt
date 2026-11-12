@@ -14,8 +14,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * 區網即時串流（AAC/ADTS over HTTP chunked）。
  *
- * 存取控制：需隨機 token，每次啟動重新產生。
+ * 存取控制：需隨機 token，每次啟動重新產生；而且只接受本機／區網／私有位址的連線（見 [PrivateNet]）。
  *   http://<手機IP>:<port>/live.aac?token=<token>
+ * 伺服器綁在所有網路介面上（熱點、USB 網路共享、乙太網路都連得進來，這是刻意的），
+ * 但行動網路上拿到的公開 IP、全球 IPv6 位址的連線會被擋下，不會暴露到網際網路。
  * 注意 HTTP 為明文，token 與音訊在區網內可被監聽，勿在公共 WiFi 使用。
  *
  * 卡住偵測（重要設計說明）：
@@ -52,6 +54,13 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
     }
 
     override fun serve(session: IHTTPSession): Response {
+        // 來源位址：NanoHTTPD 會在解析完請求標頭之後以真實的連線位址覆寫 remote-addr／http-client-ip，
+        // 客戶端自己送的同名標頭會被蓋掉，無法偽造。查不到位址時維持舊行為（只靠 token）。
+        val peer = try { session.headers["remote-addr"] ?: session.headers["http-client-ip"] } catch (_: Throwable) { null }
+        if (!peer.isNullOrBlank() && !PrivateNet.isAllowed(peer)) {
+            Log.w(TAG, "拒絕非區網位址的串流請求")
+            return newFixedLengthResponse(Response.Status.FORBIDDEN, "text/plain", "Forbidden")
+        }
         if (session.uri != "/live.aac") {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found")
         }
@@ -78,6 +87,7 @@ class AudioStreamingServer private constructor(port: Int) : NanoHTTPD(port) {
             Log.i(TAG, "新客戶端連線，目前 ${clients.size} 個")
             newChunkedResponse(Response.Status.OK, "audio/aac", pipedInput).apply {
                 addHeader("Cache-Control", "no-store")
+                addHeader("Referrer-Policy", "no-referrer")     // token 在網址裡，不要被當成 Referer 帶給別人
                 addHeader("X-Content-Type-Options", "nosniff")
                 addHeader("Connection", "close")
             }

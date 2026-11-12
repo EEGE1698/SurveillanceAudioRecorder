@@ -12,10 +12,9 @@ import android.os.Process
 import android.os.RemoteException
 import android.util.Log
 import java.io.File
-import java.io.FileOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /**
@@ -50,10 +49,17 @@ class CallCaptureService : Binder {
 
     private val lock = Any()
     @Volatile private var session: Session? = null
-    private var ownerUid = -1
+    /** 第一個通過檢查的 HELLO 的 uid；之後只有它能呼叫（見 [HelperAuth]）。 */
+    @Volatile private var ownerUid = -1
+    private val ownerLock = Any()
     private var jarPath: String? = null
+    /** 最近一次 T_INSTALL 給的（通過檢查的）APK 路徑；jar 被清掉時用它自己補回來。 */
+    @Volatile private var lastApkPath: String? = null
+    private val jarStore = JarStore(File(HelperProtocol.JAR_DIR), HelperProtocol.jarFileName(),
+        Scrcpy.JAR_SIZE, Scrcpy.JAR_SHA256) { msg -> log(msg) }
     private val ring = ArrayDeque<String>()
-    private val rnd = java.util.Random()
+    /** scid 是抽象 socket 名稱的一部分，要不可預測：不用 java.util.Random（可由少量輸出推回內部狀態）。 */
+    private val rnd = java.security.SecureRandom()
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
@@ -65,7 +71,23 @@ class CallCaptureService : Binder {
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         if (code == HelperProtocol.T_DESTROY) {
+            // Shizuku 伺服端結束使用者服務時送來。這筆交易不帶介面描述子（Shizuku 自己送的），
+            // 所以不能比照其他交易 enforceInterface，改驗呼叫端 uid。
+            // 舊版完全不驗：任何拿得到這個 Binder 的程序都能讓 helper（System.exit）結束，
+            // 通話錄到一半就沒了。
+            // 信任：helper 自己的 uid（Shizuku 伺服端是它的父程序，uid 相同）、系統層級 uid（< 10000：
+            // root／system／shell，伺服端不論以 adb 或 root 啟動都落在這裡，且本來就能殺掉這個程序）、
+            // 以及已握手的 App。其餘一般 App 的 uid 一律忽略。
+            val uid = Binder.getCallingUid()
+            if (!HelperAuth.destroyAllowed(uid, Process.myUid(), ownerUid)) {
+                log("忽略不受信任的 T_DESTROY（uid=$uid）")
+                try { reply?.writeException(SecurityException("呼叫端 uid 不符")) } catch (_: Throwable) {}
+                return true
+            }
+            // 先把子程序收乾淨（LaneRunner.stop 會確認它們真的結束），再清掉 jar，最後才結束自己：
+            // System.exit 不會等任何執行緒，順序反了就會留下還在收音的孤兒程序。
             try { shutdown("destroy") } catch (_: Throwable) {}
+            try { jarStore.remove() } catch (_: Throwable) {}
             System.exit(0)
             return true
         }
@@ -75,11 +97,21 @@ class CallCaptureService : Binder {
         try {
             data.enforceInterface(HelperProtocol.DESCRIPTOR)
             val uid = Binder.getCallingUid()
-            if (code == HelperProtocol.T_HELLO) {
-                if (ownerUid == -1) ownerUid = uid
+            if (code == HelperProtocol.T_HELLO && ownerUid == -1) {
+                // 還沒有主人：第一個 HELLO 要過關才能當主人。舊版誰先握手誰就是主人，
+                // 而且握手之前 INSTALL／START／STOP／STATUS 誰呼叫都收。
+                val why = HelperAuth.rejectNewOwner(uid, packagesOf(uid), expectedPackages())
+                if (why != null) {
+                    log("拒絕握手：$why")
+                    reply?.writeException(SecurityException("呼叫端不符"))
+                    return true
+                }
+                synchronized(ownerLock) { if (ownerUid == -1) ownerUid = uid }
             }
-            if (ownerUid != -1 && uid != ownerUid) {
-                reply?.writeException(SecurityException("呼叫端 uid 不符"))
+            val denied = HelperAuth.checkCall(code, uid, ownerUid)
+            if (denied != null) {
+                if (ownerUid == -1) log("拒絕交易 $code（uid=$uid）：$denied")
+                reply?.writeException(SecurityException(denied))
                 return true
             }
             when (code) {
@@ -137,76 +169,75 @@ class CallCaptureService : Binder {
             return true
         } catch (t: Throwable) {
             log("交易 $code 例外: $t")
-            try { reply?.writeException(RuntimeException(t.toString())) } catch (_: Throwable) {}
+            // Parcel.writeException 只支援 SecurityException、IllegalArgumentException、IllegalStateException 等幾種型別；
+            // 其他型別（包括一般的 RuntimeException）會「先寫出 0（＝沒有例外）再把例外丟出去」，
+            // 回覆裡只剩一個 0：客戶端當成沒有例外，讀到全零的內容（hello 被誤判成「版本不符」並解除綁定，
+            // install／start 變成沒有原因說明的失敗）。所以一律轉成 IllegalStateException，
+            // 並先清掉回覆中已寫的部分（框架自己處理例外時也是這樣做）。
+            try {
+                reply?.setDataSize(0)
+                reply?.setDataPosition(0)
+                reply?.writeException(if (t is SecurityException) t else IllegalStateException(t.toString()))
+            } catch (_: Throwable) {}
             return true
         }
     }
 
     // ───────────────────────── 安裝 jar ─────────────────────────
 
+    /** 呼叫端 uid 對應的套件名稱；查不到（沒有 Context、PackageManager 例外）回 null。 */
+    private fun packagesOf(uid: Int): List<String>? {
+        val ctx = appContext ?: return null
+        return try { ctx.packageManager.getPackagesForUid(uid)?.toList() } catch (_: Throwable) { null }
+    }
+
+    /** 可接受的本 App 套件名稱：編譯期常數；若 Shizuku 給了套件 Context 也一併接受。 */
+    private fun expectedPackages(): List<String> {
+        val l = ArrayList<String>(2)
+        l.add(HelperAuth.APP_PACKAGE)
+        val n = try { appContext?.packageName } catch (_: Throwable) { null }
+        if (n != null && n !in l) l.add(n)
+        return l
+    }
+
+    /** APK 路徑要像個 APK 路徑，而且符號連結解開之後也是（見 [HelperAuth.isPlausibleApkPath]）。 */
+    private fun apkUsable(p: String?): Boolean {
+        if (!HelperAuth.isPlausibleApkPath(p)) return false
+        return try { HelperAuth.isPlausibleApkPath(File(p!!).canonicalPath) } catch (_: Throwable) { false }
+    }
+
+    /** 從 APK 裡取出 assets 內的 jar；回傳的串流關閉時一併關掉 ZipFile。沒有這個項目回 null。 */
+    private fun openApkEntry(apkPath: String): InputStream? {
+        val zf = ZipFile(apkPath)
+        return try {
+            val e = zf.getEntry("assets/" + Scrcpy.JAR_ASSET)
+            if (e == null) { zf.close(); null }
+            else object : FilterInputStream(zf.getInputStream(e)) {
+                override fun close() { try { super.close() } finally { try { zf.close() } catch (_: Throwable) {} } }
+            }
+        } catch (t: Throwable) {
+            try { zf.close() } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
     /** @return (jar 路徑 or null, 說明) */
     private fun install(apkPath: String?): Pair<String?, String> {
-        val dir = File(HelperProtocol.JAR_DIR)
-        val dest = File(dir, HelperProtocol.jarFileName())
-        try {
-            if (jarOk(dest)) { jarPath = dest.absolutePath; return dest.absolutePath to "已就緒（沿用既有檔案）" }
-            val tmp = File(dir, HelperProtocol.jarFileName() + ".part")
-            var how = ""
-            var copied = false
-            if (!apkPath.isNullOrEmpty()) {
-                try {
-                    ZipFile(apkPath).use { zf ->
-                        val e = zf.getEntry("assets/" + Scrcpy.JAR_ASSET)
-                        if (e != null) { zf.getInputStream(e).use { copyTo(it, tmp) }; copied = true; how = "APK" }
-                    }
-                } catch (t: Throwable) { log("從 APK 取出失敗: $t") }
-            }
-            if (!copied) {
-                val ctx = appContext
-                if (ctx != null) {
-                    try { ctx.assets.open(Scrcpy.JAR_ASSET).use { copyTo(it, tmp) }; copied = true; how = "assets" }
-                    catch (t: Throwable) { log("從 assets 取出失敗: $t") }
-                }
-            }
-            if (!copied) return null to "找不到 scrcpy-server.jar（APK 路徑=$apkPath）"
-            if (!jarOk(tmp)) { tmp.delete(); return null to "scrcpy-server.jar 雜湊不符，已拒絕使用" }
-            tmp.setReadable(true, false)
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) return null to "無法寫入 ${dest.absolutePath}"
-            dest.setReadable(true, false)
-            jarPath = dest.absolutePath
-            return dest.absolutePath to "已安裝（來源 $how）"
-        } catch (t: Throwable) {
-            return null to "安裝例外: $t"
+        lastApkPath = null
+        val sources = ArrayList<JarStore.Source>(2)
+        if (apkUsable(apkPath)) {
+            lastApkPath = apkPath
+            sources.add(JarStore.Source("APK") { openApkEntry(apkPath!!) })
+        } else if (!apkPath.isNullOrEmpty()) {
+            log("忽略不合理的 APK 路徑: ${apkPath.take(120)}")
         }
-    }
-
-    private fun copyTo(input: InputStream, dest: File) {
-        FileOutputStream(dest).use { out ->
-            val buf = ByteArray(32 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
-            }
-            out.flush()
-        }
-    }
-
-    private fun jarOk(f: File): Boolean {
-        if (!f.isFile || f.length() != Scrcpy.JAR_SIZE) return false
-        return try { sha256(f).equals(Scrcpy.JAR_SHA256, ignoreCase = true) } catch (_: Throwable) { false }
-    }
-
-    private fun sha256(f: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        f.inputStream().use { ins ->
-            val buf = ByteArray(32 * 1024)
-            while (true) { val n = ins.read(buf); if (n < 0) break; md.update(buf, 0, n) }
-        }
-        val sb = StringBuilder()
-        for (b in md.digest()) sb.append(String.format("%02x", b))
-        return sb.toString()
+        val ctx = appContext
+        if (ctx != null) sources.add(JarStore.Source("assets") { ctx.assets.open(Scrcpy.JAR_ASSET) })
+        val r = jarStore.install(sources)
+        val f = r.file
+        if (f == null) return null to r.message
+        jarPath = f.absolutePath
+        return f.absolutePath to r.message
     }
 
     // ───────────────────────── 工作階段 ─────────────────────────
@@ -215,7 +246,9 @@ class CallCaptureService : Binder {
     private fun start(sink: IBinder, sid: Int, originUs: Long, lanes: List<HelperLane>): String? {
         synchronized(lock) {
             stopLocked("新工作階段取代舊的")
-            val jar = jarPath?.takeIf { jarOk(File(it)) }
+            // jar 不見或壞了（被清理、或另一個 helper 結束時刪掉）：用上次給的 APK 路徑自己補回來
+            val jar = jarPath?.takeIf { jarStore.isOk(File(it)) }
+                ?: install(lastApkPath).first
                 ?: return "jar 尚未安裝或已失效，請先執行安裝"
             val death = IBinder.DeathRecipient {
                 log("App 端 Binder 已死，結束工作階段")
@@ -314,6 +347,9 @@ class CallCaptureService : Binder {
 
     /** 真實環境：ProcessBuilder 啟動 app_process、LocalSocket 連抽象 socket。 */
     private class RealEnv(private val jar: String) : LaneEnv {
+        /** 子程序是本程序啟動的，身分相同（shell 或 root）；連上之後對端 uid 不符就不用。 */
+        override val expectedPeerUid: Int = Process.myUid()
+
         override fun spawn(args: List<String>): ServerProc? {
             return try {
                 val bin = if (File("/system/bin/app_process").exists()) "/system/bin/app_process" else "app_process"
@@ -329,6 +365,10 @@ class CallCaptureService : Binder {
                     override fun isAlive(): Boolean = try { p.exitValue(); false } catch (_: IllegalThreadStateException) { true }
                     override fun exitValue(): Int = try { p.exitValue() } catch (_: IllegalThreadStateException) { -1 }
                     override fun destroy() { try { p.destroy() } catch (_: Throwable) {} }
+                    // Process.destroyForcibly() 是 API 26；helper 只在 Android 11 以上才會跑，舊版退回一般結束
+                    override fun destroyForcibly() {
+                        try { if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly() else p.destroy() } catch (_: Throwable) {}
+                    }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "啟動 scrcpy 子程序失敗", t)
@@ -340,8 +380,11 @@ class CallCaptureService : Binder {
             val s = LocalSocket()
             return try {
                 s.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
+                // SO_PEERCRED：核心記下的對端 uid（對端無法偽造）。查不到就回 -1，不因此中斷錄音。
+                val peer = try { s.peerCredentials?.uid ?: -1 } catch (_: Throwable) { -1 }
                 object : StreamConn {
                     override val input: InputStream = s.inputStream
+                    override val peerUid: Int = peer
                     override fun close() { try { s.close() } catch (_: Throwable) {} }
                 }
             } catch (e: IOException) {

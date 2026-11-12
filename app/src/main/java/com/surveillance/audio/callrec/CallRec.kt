@@ -21,6 +21,14 @@ object CallRec {
     fun guard(ctx: Context): CrashLoopGuard = CrashLoopGuard(kv(ctx), { System.currentTimeMillis() })
     fun learner(ctx: Context): PlanLearner = PlanLearner(kv(ctx), { System.currentTimeMillis() })
 
+    /**
+     * 目前擁有全域通話狀態（下面三個欄位）的控制器。每個錄音 session 一個控制器，
+     * 停止後再開始時，舊控制器的收尾是非同步的、可能比新控制器的建立還晚完成：
+     * 舊版它無條件清掉 statusProvider／callActive／callInfo，把新控制器剛設好的狀態抹掉。
+     * 現在只有「目前的擁有者」才能寫這些欄位（見 CallController.isOwner）。
+     */
+    @Volatile var owner: Any? = null
+
     /** 控制器每次狀態變化時更新的即時狀態文字（診斷報告用）。 */
     @Volatile var statusProvider: (() -> String)? = null
 
@@ -63,6 +71,15 @@ object CallRec {
         } catch (_: Throwable) {}
     }
 
+    @Suppress("DEPRECATION")
+    private fun abiList(): String = try {
+        if (Build.VERSION.SDK_INT >= 21) {
+            Build.SUPPORTED_ABIS?.joinToString(",") ?: ""
+        } else {
+            listOfNotNull(Build.CPU_ABI, Build.CPU_ABI2).filter { it.isNotEmpty() }.joinToString(",")
+        }
+    } catch (_: Throwable) { "" }
+
     /** 完整診斷報告（設定頁「複製／分享」用）。 */
     fun report(ctx: Context): String {
         val app = ctx.applicationContext
@@ -70,7 +87,9 @@ object CallRec {
         env.add("時間" to java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date()))
         env.add("Android" to "${Build.VERSION.RELEASE}（API ${Build.VERSION.SDK_INT}）")
         env.add("裝置" to "${Build.MANUFACTURER} ${Build.MODEL}（${Build.DEVICE}）")
-        env.add("ABI" to (Build.SUPPORTED_ABIS?.joinToString(",") ?: ""))
+        // SUPPORTED_ABIS 是 API 21 才有的欄位；Android 4.4 直接讀會 NoSuchFieldError
+        // （而且是 Error，catch Exception 接不住），舊版改讀 CPU_ABI / CPU_ABI2。
+        env.add("ABI" to abiList())
         try {
             val pi = app.packageManager.getPackageInfo(app.packageName, 0)
             env.add("App" to "${pi.versionName}")

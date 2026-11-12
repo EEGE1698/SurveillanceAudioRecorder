@@ -5,6 +5,11 @@
     <!-- 後備路徑：外部儲存不可用時 StorageManager 會退回 filesDir/recordings，
          若此處未涵蓋，FileProvider.getUriForFile 會拋 IllegalArgumentException 閃退 -->
     <files-path name="int_recordings" path="recordings/"/>
-    <!-- 保險：涵蓋整個 external-files 根目錄 -->
-    <external-files-path name="ext_root" path="."/>
+    <!-- Android 4.4～9 選「Music」存放時，錄音檔在公開的 Music/SurveillanceAudio/（見 MusicFolderStore.SUBDIR），
+         列表上的「播放／分享」要把它轉成網址。舊版沒有涵蓋這個資料夾：FileProvider 找不到對應的根目錄，
+         拋 IllegalArgumentException，使用者只看到「無法播放」。
+         Android 10 以上走 MediaStore（直接用 content:// 網址），不經過這裡。 -->
+    <external-path name="ext_music_legacy" path="Music/SurveillanceAudio/"/>
+    <!-- 刻意只列錄音資料夾：舊版多放了一個 path="." 的「保險」，把整個 external-files 根目錄都開成可分享，
+         只要某個分享網址授權過寬，就不只錄音檔能被讀走。所有要分享的檔案都在這幾個資料夾裡。 -->
 </paths>

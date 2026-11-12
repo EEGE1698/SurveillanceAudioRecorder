@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 分段按鈕（來源／篩選）：選中的那顆有底色，舊版選中與未選中幾乎看不出差別 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/accent_dim" android:state_checked="true"/>
+    <item android:color="@android:color/transparent"/>
+</selector>

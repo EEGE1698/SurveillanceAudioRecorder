@@ -20,6 +20,16 @@ package com.surveillance.audio.callrec
  */
 private const val MAX_REL_US = 10_000_000_000_000L
 
+/**
+ * 向負無限大取整的除法（除數必須為正）。
+ * Math.floorDiv(long,long) 是 API 24 才有；Android 4.4 沒有，
+ * 這裡自備一份純 Kotlin 版，不靠建置工具把它「補」進去。
+ */
+internal fun floorDivPos(a: Long, b: Long): Long {
+    val q = a / b
+    return if (a % b < 0L) q - 1L else q
+}
+
 class PtsAligner(
     private val sampleRate: Int,
     private val frameBytes: Int,
@@ -49,7 +59,7 @@ class PtsAligner(
     private fun idxOf(ptsUs: Long): Long {
         // 夾住相對時間，避免來源給出離譜的 PTS 時乘法溢位（約 115 天，遠大於任何真實通話）
         val rel = (ptsUs - originUs).coerceIn(-MAX_REL_US, MAX_REL_US)
-        return Math.floorDiv(rel * sampleRate + 500_000L, 1_000_000L)
+        return floorDivPos(rel * sampleRate + 500_000L, 1_000_000L)
     }
 
     fun push(ptsUs: Long, data: ByteArray, off: Int, len: Int) {
@@ -119,7 +129,7 @@ class LaneMixer(
     var outputFrames = 0L
         private set
 
-    fun frameAt(us: Long): Long = Math.floorDiv((us - originUs) * sampleRate, 1_000_000L)
+    fun frameAt(us: Long): Long = floorDivPos((us - originUs) * sampleRate, 1_000_000L)
 
     /** 單聲道 16-bit 小端資料。frames 為樣本數。 */
     @Synchronized

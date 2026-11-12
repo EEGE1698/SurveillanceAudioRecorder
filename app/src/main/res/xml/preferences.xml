@@ -48,6 +48,13 @@
             app:useSimpleSummaryProvider="true"/>
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="錄音檔名">
+        <Preference
+            android:key="name_template"
+            android:title="檔名順序與自訂名稱"
+            android:summary="調整檔名裡日期、時間、類型等項目的先後，並可加上自訂名稱"/>
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="暫存區管理">
         <ListPreference
             android:key="max_storage_mb"
@@ -111,7 +118,7 @@
         <SwitchPreferenceCompat
             android:key="call_voip"
             android:title="網路電話偵測（實驗性）"
-            android:summary="嘗試錄 LINE、WhatsApp 等網路電話（Android 13 以上，需 Shizuku）。許多 App 禁止被擷取，可能錄不到。"
+            android:summary="嘗試錄 LINE、WhatsApp 等網路電話（Android 13 以上，需 Shizuku）。許多 App 禁止被擷取，可能錄不到。開啟後會以 Shizuku 的權限直接擷取其他 App 的播放聲音，系統不會再問你要錄哪些 App。"
             android:defaultValue="false"/>
         <ListPreference
             android:key="call_bitrate"

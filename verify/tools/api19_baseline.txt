@@ -1,0 +1,20 @@
+# 已人工確認、可以接受的「API 19 沒有、但沒看到版本保護」的參照（apiscan.py 標記 [!]）。
+# 格式：<種類> <類別> <成員> ⇐ <出處>
+# run_audit.sh 發現這份清單以外的 [!] 就失敗；清單內的若消失只會提醒（代表程式改過，可以刪掉該行）。
+#
+# 一、樁造成的假警報：樁把 MaterialToolbar 寫成繼承 android.widget.Toolbar（API 21）；
+#     真正的 Material 函式庫裡它繼承 androidx.appcompat.widget.Toolbar，沒有這個問題。
+MISSING_CLASS(indy) android/widget/Toolbar$OnMenuItemClickListener ⇐ com/surveillance/audio/RecordHistoryActivity.onCreate(Landroid/os/Bundle;)V
+# 二、有保護，只是保護寫在別處（旗標 legacyBuffers = !Compat.hasIndexedCodecBuffers，即 SDK_INT >= 21 才走新 API）。
+MISSING_METHOD android/media/MediaCodec getInputBuffer(I)Ljava/nio/ByteBuffer; ⇐ com/surveillance/audio/encoder/AacAudioEncoder.inputBufferAt(Landroid/media/MediaCodec;I)Ljava/nio/ByteBuffer;
+MISSING_METHOD android/media/MediaCodec getOutputBuffer(I)Ljava/nio/ByteBuffer; ⇐ com/surveillance/audio/encoder/AacAudioEncoder.outputBufferAt(Landroid/media/MediaCodec;I)Ljava/nio/ByteBuffer;
+# 三、有保護，保護在呼叫端：StoreFactory 只在 Compat.hasStorageAccessFramework（API 21）時才建立 CustomFolderStore。
+MISSING_METHOD android/provider/DocumentsContract buildDocumentUriUsingTree(Landroid/net/Uri;Ljava/lang/String;)Landroid/net/Uri; ⇐ com/surveillance/audio/storage/CustomFolderStore.childUri(Lcom/surveillance/audio/storage/CustomFolderStore$Child;)Landroid/net/Uri;
+# 四、Kotlin 資料類別自動產生的 hashCode()（jvmTarget 1.8 以上會呼叫 Boolean/Integer/Long.hashCode(基本型別)，API 24 才有）；
+#     Android Gradle 外掛的 D8 在 minSdk < 24 時會改寫這類呼叫（標準行為，不是本專案的程式碼）。
+MISSING_METHOD java/lang/Boolean hashCode(Z)I ⇐ com/surveillance/audio/callrec/ChainRequest.hashCode()I
+MISSING_METHOD java/lang/Boolean hashCode(Z)I ⇐ com/surveillance/audio/callrec/HelperLane.hashCode()I
+MISSING_METHOD java/lang/Boolean hashCode(Z)I ⇐ com/surveillance/audio/callrec/HelperPlan.hashCode()I
+MISSING_METHOD java/lang/Boolean hashCode(Z)I ⇐ com/surveillance/audio/storage/RecordingEntry.hashCode()I
+MISSING_METHOD java/lang/Integer hashCode(I)I ⇐ com/surveillance/audio/callrec/InputCandidate.hashCode()I
+MISSING_METHOD java/lang/Long hashCode(J)I ⇐ com/surveillance/audio/storage/RecordingEntry.hashCode()I

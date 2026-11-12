@@ -33,28 +33,28 @@ import java.util.concurrent.TimeUnit
  * StatFs 會直接拋例外，預檢等於沒做卻給人已檢查的錯覺。
  * 實際的保護來自「長度驗證 + 原子替換」：空間不足造成的截斷寫入
  * 會在長度比對時被攔下，暫存檔刪除後重試，正式檔名永遠不會被污染。
- * 另以 runAttemptCount 設重試上限，避免持續性失敗無限重試耗電。
+ * 重試上限由 [BackupRetryPolicy] 記帳：真失敗與「延後」（非 WiFi、錄製中）分開算，
+ * 延後不會燒掉失敗次數；放棄時改記「備份失敗」並保留暫存檔，不再假裝成已備份。
  */
 class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
+    /** 重試記帳；計數放 SharedPreferences，跨行程、跨 Worker 重啟都在。 */
+    private val policy by lazy { BackupRetryPolicy(PrefsAttemptStore(applicationContext)) }
+
     override suspend fun doWork(): Result {
-        // 持續性失敗（例如目標空間長期不足）不該無限重試，
-        // 每次重試都會喚醒裝置並重新複製整個檔案。
-        if (runAttemptCount >= MAX_ATTEMPTS) {
-            val p = inputData.getString(KEY_FILE_PATH)
-            Log.e(TAG, "已重試 $runAttemptCount 次仍失敗，放棄：$p")
-            // 必須解除 backupPending，否則該暫存檔會永遠卡在保護名單、無法清理
-            p?.let {
-                RecordingLedger.markBackedUp(applicationContext, it)
-                StagingJanitor.sweepOne(applicationContext, File(it))
-            }
-            return Result.failure()
-        }
         val filePath = inputData.getString(KEY_FILE_PATH) ?: return Result.failure()
         val file = File(filePath)
+        // 保險絲：就算記帳邏輯有漏洞，也不能無限喚醒裝置
+        if (runAttemptCount >= BackupRetryPolicy.HARD_CAP) {
+            return giveUp(file, "WorkManager 已執行 $runAttemptCount 次")
+        }
         if (!file.exists() || file.length() == 0L) {
-            // 檔案已不在（被刪、被改名、或根本是空檔）：沒有東西可備份，帳本記錄也不必再留
+            // 檔案已不在（被刪、被改名、或根本是空檔）：沒有東西可備份，帳本記錄也不必再留。
+            // 重試不會讓不存在的檔案變出來，所以仍回成功（回失敗只會讓 WorkManager 白白重排）；
+            // 但要留下一行警告：若是暫存檔在複製前就不見了，雲端不會有這個檔案，事後才查得到原因。
+            Log.w(TAG, "來源檔${if (file.exists()) "是空檔" else "已不存在"}，略過備份：${file.name}")
             RecordingLedger.forget(applicationContext, filePath)
+            resetAttempts(filePath)
             return Result.success()
         }
 
@@ -72,7 +72,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         // 若需求就是「只有 WiFi 才傳」，必須在此再確認一次傳輸型態。
         if (!Compat.isUnmeteredConnected(applicationContext)) {
             Log.i(TAG, "目前非 WiFi 連線，延後備份")
-            return Result.retry()
+            return deferred(file, "一直不是 WiFi 連線")      // 沒有嘗試傳輸，不算失敗
         }
 
         // 正在寫入中的檔案絕不上傳（ADTS 尚未寫完）
@@ -80,7 +80,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         // 誤判為錄製中而一路 retry 到上限放棄，最後被標成「已備份」——雲端其實沒有。
         if (file.absolutePath in RecordingLedger.recordingPaths(applicationContext)) {
             Log.i(TAG, "檔案錄製中，稍後再傳：${file.name}")
-            return Result.retry()
+            return deferred(file, "檔案一直處於錄製中")      // 沒有嘗試傳輸，不算失敗
         }
 
         // Android 4.4 沒有 SAF 樹狀存取（ACTION_OPEN_DOCUMENT_TREE 為 API 21），
@@ -101,7 +101,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 val dir = DocumentFile.fromTreeUri(applicationContext, Uri.parse(folderUriStr))
                 if (dir == null || !dir.canWrite()) {
                     Log.e(TAG, "備份資料夾不可寫，稍後重試")
-                    return@withContext Result.retry()
+                    return@withContext failed(file, "備份資料夾一直不可寫")
                 }
 
                 val expectedLength = file.length()
@@ -118,17 +118,20 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 dir.findFile(file.name + PART_SUFFIX)?.delete()
 
                 partFile = dir.createFile("application/octet-stream", file.name + PART_SUFFIX)
-                    ?: return@withContext Result.retry()
+                    ?: return@withContext failed(file, "無法在備份資料夾建立檔案")
 
                 try {
                     applicationContext.contentResolver.openOutputStream(partFile.uri)?.use { out ->
                         file.inputStream().use { input -> input.copyTo(out, COPY_BUFFER) }
-                    } ?: return@withContext Result.retry()
+                    } ?: run {
+                        partFile.delete()
+                        return@withContext failed(file, "無法開啟備份檔的輸出串流")
+                    }
                 } catch (e: java.io.IOException) {
                     // 目標空間不足會在此處拋出。不做事前 StatFs 檢查的原因見類別註解。
                     Log.e(TAG, "寫入失敗（可能是目標空間不足）：${e.message}")
                     partFile.delete()
-                    return@withContext Result.retry()
+                    return@withContext failed(file, "寫入一直失敗（${e.message}）")
                 }
 
                 // 寫入後驗證長度：空間不足導致的截斷會在這裡被攔下
@@ -136,7 +139,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 if (written != expectedLength) {
                     Log.e(TAG, "長度不符（預期 $expectedLength，實得 $written），刪除暫存檔重試")
                     partFile.delete()
-                    return@withContext Result.retry()
+                    return@withContext failed(file, "寫入後長度一直不符")
                 }
 
                 // 原子替換：確認完整後才動正式檔名
@@ -144,7 +147,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 if (!partFile.renameTo(file.name)) {
                     Log.e(TAG, "更名失敗：${file.name}")
                     partFile.delete()
-                    return@withContext Result.retry()
+                    return@withContext failed(file, "備份檔一直無法更名")
                 }
 
                 Log.d(TAG, "備份成功: ${file.name} ($written bytes)")
@@ -155,17 +158,22 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 // 繼續 retry 只會反覆喚醒裝置浪費電量。
                 Log.e(TAG, "備份資料夾授權已失效，請重新選擇資料夾", e)
                 try { partFile?.delete() } catch (_: Exception) {}
-                finishStaging(file)  // 這個 Worker 已經 failure、不會再被重試，旗標不放掉就永遠卡住
-                Result.failure()
+                // 放掉 backupPending（否則永遠卡住），但雲端沒有副本——記成「備份失敗」並保留暫存檔，
+                // 使用者重新選擇資料夾後按同步還補得回來。舊版這裡當成已備份、連暫存檔一起清掉。
+                giveUp(file, "備份資料夾授權已失效")
             } catch (e: IllegalArgumentException) {
                 Log.e(TAG, "備份目標 URI 無效，需重新設定", e)
                 try { partFile?.delete() } catch (_: Exception) {}
-                finishStaging(file)
-                Result.failure()
+                giveUp(file, "備份目標 URI 無效")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 工作被取代／取消（例如手動同步以 REPLACE 排入新工作）：不是失敗，不記帳；
+                // 殘留的 .part 由下次執行開頭清掉。
+                try { partFile?.delete() } catch (_: Exception) {}
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "備份失敗: ${file.name}", e)
                 try { partFile?.delete() } catch (_: Exception) {}
-                Result.retry()
+                failed(file, "備份一直出錯（${e.javaClass.simpleName}）")
             }
         }
     }
@@ -179,7 +187,7 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             val dir = Compat.legacyBackupDir()
             if (!dir.exists() && !dir.mkdirs()) {
                 Log.e(TAG, "無法建立備份資料夾：${dir.absolutePath}")
-                return Result.retry()
+                return failed(file, "一直無法建立備份資料夾")
             }
             val expected = file.length()
             val target = File(dir, file.name)
@@ -198,29 +206,29 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             } catch (e: java.io.IOException) {
                 Log.e(TAG, "寫入失敗（可能是空間不足）：${e.message}")
                 part.delete()
-                return Result.retry()
+                return failed(file, "寫入一直失敗（${e.message}）")
             }
 
             if (part.length() != expected) {
                 Log.e(TAG, "長度不符（預期 $expected，實得 ${part.length()}），刪除暫存檔重試")
                 part.delete()
-                return Result.retry()
+                return failed(file, "寫入後長度一直不符")
             }
             if (target.exists()) target.delete()
             if (!part.renameTo(target)) {
                 Log.e(TAG, "更名失敗：${file.name}")
                 part.delete()
-                return Result.retry()
+                return failed(file, "備份檔一直無法更名")
             }
             Log.d(TAG, "備份成功（公開資料夾）: ${file.name}")
             finishStaging(file)
             Result.success()
         } catch (e: SecurityException) {
             Log.e(TAG, "缺少外部儲存寫入權限", e)
-            finishStaging(file)
-            Result.failure()
+            giveUp(file, "缺少外部儲存寫入權限")      // 重試不會好；暫存檔保留，授權後可手動同步
         } catch (e: Exception) {
-            Log.e(TAG, "備份失敗: ${file.name}", e); Result.retry()
+            Log.e(TAG, "備份失敗: ${file.name}", e)
+            failed(file, "備份一直出錯（${e.javaClass.simpleName}）")
         }
     }
 
@@ -235,7 +243,51 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
      */
     private fun finishStaging(file: File) {
         RecordingLedger.markBackedUp(applicationContext, file.absolutePath)
+        resetAttempts(file.absolutePath)
         StagingJanitor.sweepOne(applicationContext, file)
+    }
+
+    /**
+     * 真的嘗試傳輸了、但沒成功：記一次失敗，沒超過上限就稍後重試，超過就放棄。
+     * 記帳本身出錯（SharedPreferences 異常）時退回「照常重試」——寧可多試，也不能讓記帳錯誤弄丟備份。
+     */
+    private fun failed(file: File, reason: String): Result {
+        val verdict = try { policy.onFailure(file.absolutePath) } catch (e: Exception) {
+            Log.w(TAG, "重試記帳失敗，照常重試", e); BackupRetryPolicy.Verdict.RETRY
+        }
+        return if (verdict == BackupRetryPolicy.Verdict.RETRY) Result.retry() else giveUp(file, reason)
+    }
+
+    /** 沒有嘗試傳輸（非 WiFi、錄製中）：不算失敗，只受寬鬆的延後上限約束。 */
+    private fun deferred(file: File, reason: String): Result {
+        val verdict = try { policy.onDeferral(file.absolutePath) } catch (e: Exception) {
+            Log.w(TAG, "重試記帳失敗，照常重試", e); BackupRetryPolicy.Verdict.RETRY
+        }
+        return if (verdict == BackupRetryPolicy.Verdict.RETRY) Result.retry() else giveUp(file, reason)
+    }
+
+    /**
+     * 放棄這個檔案的雲端備份。
+     * 必須放掉 backupPending（否則暫存檔永遠卡在保護名單），但**不能**標成「已備份」更不能順手清掉暫存檔——
+     * 雲端沒有副本，暫存檔是唯一的來源。改記「備份失敗」：暫存檔保留一段時間，手動同步成功才轉成已備份。
+     */
+    private fun giveUp(file: File, reason: String): Result {
+        Log.e(TAG, "放棄雲端備份（$reason）：${file.name}；暫存檔保留，可手動同步重試")
+        RecordingLedger.markBackupGaveUp(applicationContext, file.absolutePath)
+        resetAttempts(file.absolutePath)
+        return Result.failure()
+    }
+
+    private fun resetAttempts(path: String) {
+        try { policy.reset(path) } catch (e: Exception) { Log.w(TAG, "重試記帳歸零失敗", e) }
+    }
+
+    /** 重試計數的 SharedPreferences 實作。 */
+    private class PrefsAttemptStore(context: Context) : BackupRetryPolicy.Store {
+        private val sp = context.getSharedPreferences("backup_attempts", Context.MODE_PRIVATE)
+        override fun get(key: String): Int = sp.getInt(key, 0)
+        override fun put(key: String, value: Int) { sp.edit().putInt(key, value).apply() }
+        override fun remove(key: String) { sp.edit().remove(key).apply() }
     }
 
     companion object {
@@ -243,14 +295,23 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         private const val TAG = "AudioUploadWorker"
         private const val PART_SUFFIX = ".part"
         private const val COPY_BUFFER = 64 * 1024
-        /** 重試上限，超過即放棄（避免持續性失敗無限喚醒裝置） */
-        private const val MAX_ATTEMPTS = 8
 
         /** 暫存檔的刪除由帳本與 StagingJanitor 統一決定，此處不需要參數。 */
         fun enqueue(context: Context, file: File) {
+            // 重新排入（手動同步、發布完成後的首次排入）＝新的一輪：記帳歸零；
+            // 先前「備份失敗」的檔案回到「備份進行中」，保留政策在 Worker 跑完之前不得動它。
+            // 這些是輔助記帳，出任何錯都不能妨礙排入備份本身。
+            try {
+                BackupRetryPolicy(PrefsAttemptStore(context)).reset(file.absolutePath)
+                RecordingLedger.markBackupRetry(context, file.absolutePath)
+            } catch (e: Exception) {
+                Log.w(TAG, "排入備份前的記帳整理失敗（不影響排入）", e)
+            }
+            // 只要求 WiFi（不計量網路）。舊版另外要求「電量不低」：低電量時工作一直排隊、不會備份，
+            // 畫面上卻看不出來，使用者以為已在備份——而電量低正是手機隨時可能關機、最該趕快備份的時候。
+            // 需求是「連上 WiFi 就傳」，所以不加電量條件。
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.UNMETERED) // 僅 WiFi
-                .setRequiresBatteryNotLow(true)
                 .build()
             val request = OneTimeWorkRequestBuilder<AudioUploadWorker>()
                 .setConstraints(constraints)
@@ -261,11 +322,27 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
             // REPLACE 確保手動同步一定生效（KEEP 會在舊工作卡在重試時靜默忽略新請求）。
             // 取消進行中的上傳是安全的：上面的暫存檔機制保證不會留下不完整的正式檔。
             WorkManager.getInstance(context).enqueueUniqueWork(
-                "backup_${file.name}",
+                workName(file),
                 ExistingWorkPolicy.REPLACE,
                 request
             )
         }
+
+        /**
+         * 取消某個檔案排程中的備份（列表改名之後，備份改以新檔名排入，舊名稱的工作要撤掉）。
+         * 該檔的重試計數一併清掉。出任何錯都只記錄，不丟出——這是輔助動作。
+         */
+        fun cancel(context: Context, file: File) {
+            try { BackupRetryPolicy(PrefsAttemptStore(context)).reset(file.absolutePath) } catch (e: Exception) {
+                Log.w(TAG, "重試記帳歸零失敗", e)
+            }
+            try { WorkManager.getInstance(context).cancelUniqueWork(workName(file)) } catch (e: Exception) {
+                Log.w(TAG, "取消備份工作失敗：${file.name}", e)
+            }
+        }
+
+        /** 排入與取消要用同一個名稱，所以集中在一處。 */
+        private fun workName(file: File) = "backup_${file.name}"
 
         const val TAG_UPLOAD = "audio_upload"
     }

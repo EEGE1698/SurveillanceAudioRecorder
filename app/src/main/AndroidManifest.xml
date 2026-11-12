@@ -28,10 +28,10 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <uses-permission android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30"/>
+    <!-- 只宣告用得到的藍牙權限：本 App 不掃描、不配對藍牙裝置，只把已連線的藍牙耳機當錄音來源（startBluetoothSco／
+         setCommunicationDevice 在 Android 12 以上需要 BLUETOOTH_CONNECT）。舊版另外宣告了 BLUETOOTH_SCAN，
+         但沒有任何程式碼用它、執行期也從不請求，多餘的權限只會讓安裝時的權限清單變長。 -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation"
-        tools:targetApi="s"/>
 
     <application
         android:name=".SurveillanceApp"
@@ -88,6 +88,9 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <!-- 部分廠牌（小米、華為、HTC 等）的「快速開機」不送標準的 BOOT_COMPLETED，改送這兩個 -->
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
             </intent-filter>
         </receiver>
 

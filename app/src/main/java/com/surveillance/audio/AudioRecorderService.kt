@@ -17,7 +17,9 @@ import com.surveillance.audio.callrec.CallController
 import com.surveillance.audio.callrec.CallRec
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -48,6 +50,16 @@ class AudioRecorderService : Service() {
     @Volatile private var inCall = false
     /** 環境錄音器已啟動（命令通道已建立）。在這之前收到的通話開始，改由啟動後的「接續通話」處理。 */
     @Volatile private var recorderReady = false
+    /**
+     * 錄音器的「啟動」一律排進這條單一執行緒，依序執行（第二十輪）。
+     * 舊版每次啟動都開一個新協程：快速按「開始→停止→開始」時，幾個啟動協程可能同時在跑、
+     * 彼此與停止的先後順序也不保證。
+     */
+    private val lifecycleExec: java.util.concurrent.ExecutorService =
+        java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "rec-lifecycle").also { it.isDaemon = true } }
+    /** 保護 recorderReady 的「檢查＋設定」與停止時的重置不交錯。 */
+    private val lifeLock = Any()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /**
      * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
@@ -195,6 +207,11 @@ class AudioRecorderService : Service() {
         if (!enterForeground()) {
             isRecording.set(false)
             markState(recording = false)
+            // 開機自動啟動：Android 14 的 startForegroundService() 可以先成功，拒絕發生在上面的 startForeground()，
+            // BootReceiver 的 try/catch 接不到；而且此時沒有畫面可以顯示錯誤，使用者會以為正在錄音。改發通知請他手動開始。
+            if (intent?.getBooleanExtra(EXTRA_FROM_BOOT, false) == true) {
+                try { BootReceiver.notifyManualStart(this) } catch (_: Throwable) {}
+            }
             stopSelf()
             return
         }
@@ -259,19 +276,82 @@ class AudioRecorderService : Service() {
         persistRecordingState(true)
         markState(recording = true)
         createCallController(dir)
-        CoroutineScope(Dispatchers.IO).launch {
-            chunkedRecorder.start(dir, streamingServer, audioRouteManager)
-            // 服務是在通話進行中才啟動（例如被系統殺掉後 START_STICKY 重啟）：把進行中的通話接起來。
-            // 必須等錄音器啟動之後（命令通道才存在），否則切標命令會被丟掉。
-            recorderReady = true
-            if (inCall && isRecording.get()) {
-                Log.w(TAG, "錄音啟動時通話已在進行中")
-                beginCall(callController, incoming = false)
-            }
-        }
+        launchRecorderStart(dir)
         startHeartbeat()
         broadcastStatus("recording")
         Log.i(TAG, "Service 啟動")
+    }
+
+    /**
+     * 排程錄音器的啟動。
+     *
+     * 舊版是 `CoroutineScope(IO).launch { chunkedRecorder.start(...) }`，有兩個洞：
+     *  1. 按下開始後立刻按停止：stop() 先到，排隊中的 start() 才執行，錄音在服務已停止之後才冒出來
+     *     （沒有前台通知、使用者以為停了，麥克風卻還在收音）。
+     *  2. 停止後立刻再開始：新啟動與舊 session 的收尾同時進行，舊收尾拆掉新 session 剛建好的東西。
+     * 現在：要求的當下（主執行緒）取號；排進單一執行緒；先等舊 session 收尾完，再帶著號碼啟動，
+     * 號碼過期（期間有停止）錄音器會直接拒絕。
+     */
+    private fun launchRecorderStart(dir: java.io.File) {
+        // 在「要求」的當下把號碼與要用的物件抓好：稍後執行時，欄位可能已被停止／重啟改掉。
+        val ticket = chunkedRecorder.ticket()
+        val server = streamingServer
+        val route = audioRouteManager
+        try {
+            lifecycleExec.execute { runRecorderStart(ticket, dir, server, route) }
+        } catch (t: Throwable) {   // 例如服務已在銷毀、執行緒池已關閉
+            Log.e(TAG, "排程錄音器啟動失敗", t)
+            abortStart(ticket, "無法啟動錄音：${t.message}")
+        }
+    }
+
+    /** 在 lifecycleExec 上執行。 */
+    private fun runRecorderStart(ticket: Int, dir: java.io.File, server: AudioStreamingServer?, route: AudioRouteManager) {
+        // 快速「停止→再開始」時，舊 session 的收尾（關檔、放掉 AudioRecord）可能還在跑，先等它完成。
+        // 等待期間若又按了停止，號碼已作廢，下面的 start 會拒絕。
+        if (!chunkedRecorder.awaitIdle(START_WAIT_IDLE_MS)) {
+            Log.e(TAG, "上一個錄音遲遲沒有收尾完成，放棄這次啟動")
+            abortStart(ticket, "上一個錄音尚未收尾完成，請稍後再按一次開始")
+            return
+        }
+        val started = try {
+            chunkedRecorder.start(dir, server, route, ticket)
+        } catch (t: Throwable) {
+            Log.e(TAG, "錄音器啟動丟出例外", t)
+            abortStart(ticket, "錄音啟動失敗：${t.message}")
+            return
+        }
+        if (!started) {
+            // 期間有人按了停止（號碼作廢）：服務已經收攤，什麼都不用做。
+            // 若號碼其實還有效卻被拒絕（理論上不會發生），abortStart 會把狀態收乾淨。
+            Log.i(TAG, "啟動要求已過期或被拒絕，略過")
+            abortStart(ticket, "錄音器拒絕啟動")
+            return
+        }
+        // 設定「已就緒」要和停止時的重置互斥：停止若在這之前發生，isRecording 已是 false，就不能再把它設回 true，
+        // 否則下一次錄音一開始就被誤判成「已就緒」，通話開始的切標命令會被丟進還不存在的命令通道。
+        synchronized(lifeLock) {
+            if (!isRecording.get() || ticket != chunkedRecorder.ticket()) return
+            recorderReady = true
+        }
+        // 服務是在通話進行中才啟動（例如被系統殺掉後 START_STICKY 重啟）：把進行中的通話接起來。
+        // 必須等錄音器啟動之後（命令通道才存在），否則切標命令會被丟掉。
+        if (inCall && isRecording.get()) {
+            Log.w(TAG, "錄音啟動時通話已在進行中")
+            beginCall(callController, incoming = false)
+        }
+    }
+
+    /**
+     * 啟動失敗的收尾。一律回到主執行緒處理，與開始／停止指令序列化：
+     * 只有「這次要求還是最新的」才動作，不會誤殺之後重新開始的錄音。
+     */
+    private fun abortStart(ticket: Int, message: String) {
+        mainHandler.post {
+            if (!isRecording.get() || ticket != chunkedRecorder.ticket()) return@post
+            broadcastStatus("fatal", message)
+            stopRecording()
+        }
     }
 
     /**
@@ -541,7 +621,7 @@ class AudioRecorderService : Service() {
         RecordingStats.inCall = false; RecordingStats.level = 0f
         // lastCallState／inCall 反映的是手機真實狀態，與錄音啟停無關，故不重設：
         // 通話中停止再重新開始錄音時，才能接續進行中的通話。
-        recorderReady = false
+        synchronized(lifeLock) { recorderReady = false }
         heartbeatJob?.cancel()
         audioRouteManager.stopMonitoring()
         // 先收通話檔（控制器在自己的執行緒上收尾），再停環境錄音
@@ -626,6 +706,8 @@ class AudioRecorderService : Service() {
             receiversRegistered = false
         }
         if (isRecording.get()) stopRecording()
+        // 還在排隊或等待中的啟動工作一併中止（它們的號碼在 stopRecording 時已作廢，本來就會被拒絕）
+        try { lifecycleExec.shutdownNow() } catch (_: Throwable) {}
     }
 
     /**
@@ -649,6 +731,8 @@ class AudioRecorderService : Service() {
 
     companion object {
         const val ACTION_START = "com.surveillance.audio.START"
+        /** 這次啟動來自開機廣播（BootReceiver）；前台服務被系統拒絕時據此發通知。 */
+        const val EXTRA_FROM_BOOT = "com.surveillance.audio.FROM_BOOT"
         const val ACTION_STOP = "com.surveillance.audio.STOP"
         const val ACTION_PAUSE = "com.surveillance.audio.PAUSE"
         const val ACTION_RESUME = "com.surveillance.audio.RESUME"
@@ -689,6 +773,8 @@ class AudioRecorderService : Service() {
          * 設短一點可縮小「服務異常死亡但程序仍在」時的耗電窗口。
          */
         private const val WAKELOCK_TIMEOUT_MS = 15 * 60 * 1000L
+        /** 等上一個錄音完整收尾的上限（收尾最壞約數秒：關檔、停編碼器、放掉 AudioRecord）。 */
+        private const val START_WAIT_IDLE_MS = 8_000L
         private const val STATE_PREFS = "recorder_state"
         private const val KEY_WAS_RECORDING = "was_recording"
         private const val KEY_LAST_SOURCE = "last_source_ordinal"

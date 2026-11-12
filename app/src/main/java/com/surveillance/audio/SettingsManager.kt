@@ -3,6 +3,8 @@ package com.surveillance.audio
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
+import com.surveillance.audio.storage.NameTemplate
+import com.surveillance.audio.storage.SortMode
 
 class SettingsManager(context: Context) {
     private val p: SharedPreferences = PreferenceManager.getDefaultSharedPreferences(context)
@@ -117,4 +119,29 @@ class SettingsManager(context: Context) {
     var autoDeleteDays: Int
         get() = p.getString("auto_delete_days", "30")?.toIntOrNull() ?: 30
         set(v) = p.edit().putString("auto_delete_days", v.toString()).apply()
+
+    // ── 檔名順序與列表排序（第二十輪） ──
+
+    /**
+     * 新錄音檔名的組成順序（見 [NameTemplate]）。預設 TDHSN 與舊版格式完全相同。
+     * 讀寫都會整理成合法順序：存了亂碼也不會讓錄音取不到檔名。
+     */
+    var nameOrder: String
+        get() = NameTemplate.normalizeOrder(p.getString("name_order", NameTemplate.DEFAULT_ORDER))
+        set(v) = p.edit().putString("name_order", NameTemplate.normalizeOrder(v)).apply()
+
+    /** 檔名裡的自訂名稱（選填，例如「辦公室」）。空字串＝不使用。 */
+    var nameLabel: String
+        get() = NameTemplate.sanitizeLabel(p.getString("name_label", ""))
+        set(v) = p.edit().putString("name_label", NameTemplate.sanitizeLabel(v)).apply()
+
+    /** 段號補零成 3 位（001、002…），讓檔案總管依名稱排序時就是時間順序。 */
+    var nameSeqPad: Boolean
+        get() = p.getBoolean("name_seq_pad", false)
+        set(v) = p.edit().putBoolean("name_seq_pad", v).apply()
+
+    /** 錄音紀錄列表的排列方式（[SortMode.code]）。 */
+    var historySort: String
+        get() = SortMode.fromCode(p.getString("history_sort", null)).code
+        set(v) = p.edit().putString("history_sort", SortMode.fromCode(v).code).apply()
 }

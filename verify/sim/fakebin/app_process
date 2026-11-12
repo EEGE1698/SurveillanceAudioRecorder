@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# 假的 app_process：模擬「以 shell 身分執行 scrcpy-server（audio only、raw）」那一端，
+# 讓 JVM 測試能走完 helper 的整條路：啟動子程序 → 連 socket → 解析串流 → Binder 回傳。
+#
+# 啟動時先照真實 scrcpy-server 的標準驗證參數：版本、選項名稱（對照 jar 裡 classes.dex 的字串）、CLASSPATH 指向的 jar（SHA-256）。
+# 任何一項不符就以非 0 結束並印出原因（App 端會把最後幾行輸出放進錯誤訊息）。
+#
+# 行為依 audio_source 決定：
+#   mic                      左聲道有聲、右聲道全零（App 應取左聲道）
+#   voice-call               左右都有聲且右聲道＝左＋100（App 應取平均＝左＋50）
+#   voice-call-downlink      左右相同
+#   voice-call-uplink        stream meta = 0（擷取失敗，例如 Android 11 螢幕鎖定）
+#   playback                 stream meta = 1（設定錯誤）
+#   mic-voice-recognition    還沒建立 socket 就以 exit=3 結束
+#   mic-voice-communication  送 20 包後關閉連線（串流結束）
+import os, sys, time, socket, struct, signal, json, zipfile, hashlib
+
+def out(s):
+    print(s, flush=True)
+
+def die(msg, code=2):
+    out("ERROR: " + msg)
+    sys.exit(code)
+
+KEYS = ["scid", "log_level", "tunnel_forward", "video", "control", "audio", "audio_codec", "audio_source",
+        "audio_dup", "cleanup", "stay_awake", "show_touches", "power_on", "clipboard_autosync"]
+SEEDS = {"mic": 0, "voice-call": 1111, "voice-call-downlink": 2222, "voice-call-uplink": 3333,
+         "mic-voice-communication": 4444, "mic-voice-recognition": 5555, "playback": 6666}
+
+sockdir = os.environ.get("SIM_SOCKDIR") or die("SIM_SOCKDIR 未設定")
+argv = sys.argv[1:]
+if len(argv) < 3: die("參數太少: %r" % argv)
+if argv[0] != "/": die("第一個參數應為 '/'（app_process 的 cmd dir），實際 %r" % argv[0])
+if argv[1] != "com.genymobile.scrcpy.Server": die("主類別不對: %r" % argv[1])
+if argv[2] != "5.0.1": die("伺服器版本(5.0.1)與用戶端(%s)不符" % argv[2])
+
+opts = {}
+for a in argv[3:]:
+    if "=" not in a: die("選項格式錯誤（缺少 =）: %r" % a)
+    k, v = a.split("=", 1)
+    if k in opts: die("選項重複: " + k)
+    opts[k] = v
+
+cp = os.environ.get("CLASSPATH", "")
+if not cp or not os.path.isfile(cp): die("CLASSPATH 沒有指向存在的 jar: %r" % cp)
+sha = hashlib.sha256(open(cp, "rb").read()).hexdigest()
+exp = os.environ.get("SIM_EXPECT_SHA", "")
+if exp and sha.lower() != exp.lower(): die("CLASSPATH 的 jar 雜湊不符: " + sha)
+try:
+    dex = zipfile.ZipFile(cp).read("classes.dex")
+except Exception as e:
+    die("jar 讀不出 classes.dex: %s" % e)
+if b"Lcom/genymobile/scrcpy/Server;" not in dex: die("jar 內沒有 com.genymobile.scrcpy.Server")
+for k in opts:
+    if k not in KEYS: die("測試用假伺服器不認得選項: " + k)
+    if k.encode() not in dex: die("真實 scrcpy-server 的 classes.dex 裡找不到選項名稱: " + k)
+for need in ("scid", "audio_source", "audio", "video", "control"):
+    if need not in opts: die("缺少必要選項: " + need)
+if opts.get("video") != "false" or opts.get("control") != "false" or opts.get("audio") != "true":
+    die("只應開啟音訊: video=%s control=%s audio=%s" % (opts.get("video"), opts.get("control"), opts.get("audio")))
+if opts.get("audio_codec") != "raw": die("audio_codec 應為 raw")
+if opts.get("tunnel_forward") != "true": die("tunnel_forward 應為 true")
+src = opts["audio_source"]
+if src not in SEEDS: die("不認得的 audio_source: " + src)
+scid = int(opts["scid"], 16)
+
+json.dump({"argv": argv, "classpath": cp, "pid": os.getpid(), "env_has_classpath": True},
+          open(os.path.join(sockdir, "args_%08x.json" % scid), "w"))
+
+out("[server] INFO: scrcpy 5.0.1 (simulated)")
+out("[server] INFO: Device: SimCo SimPhone (Android 11)")
+if src == "mic-voice-recognition":
+    out("ERROR: simulated crash before opening the socket")
+    sys.exit(3)
+
+path = os.path.join(sockdir, "scrcpy_%08x" % scid)
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+time.sleep(0.15)                         # 子程序需要一點時間才開得好 socket：讓 App 端的連線重試被走過
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+srv.listen(1)
+
+def bye(*_):
+    try: os.unlink(path)
+    except Exception: pass
+    os._exit(0)
+# 測試旗標：SIM_SOCKDIR 底下有 ignore_term 這個檔案時，模擬「卡住的子程序」——不理會一般的結束要求（SIGTERM）、
+# 連線斷了也不結束，只有 SIGKILL 殺得掉。helper 停止時必須升級成強制結束，不能留下還在收音的孤兒程序。
+STUCK = os.path.exists(os.path.join(sockdir, "ignore_term"))
+signal.signal(signal.SIGTERM, signal.SIG_IGN if STUCK else bye)
+
+conn, _ = srv.accept()
+out("[server] INFO: client connected")
+try:
+    conn.sendall(b"\x00")
+    conn.sendall(b"SimPhone".ljust(64, b"\x00"))
+    codec = {"voice-call-uplink": 0, "playback": 1}.get(src, 0x00726177)
+    conn.sendall(struct.pack(">I", codec))
+    if codec != 0x00726177:
+        out("ERROR: Audio capture failed" if codec == 0 else "ERROR: invalid audio config")
+        time.sleep(0.3)
+        bye()
+    FR = 480
+    seed = SEEDS[src]
+    start = time.monotonic()
+    n = 0
+    while True:
+        due = start + (n + 1) * 0.010
+        now = time.monotonic()
+        if now < due: time.sleep(due - now)
+        vals = []
+        base = n * FR
+        for i in range(FR):
+            v = ((base + i) * 37 + seed) % 20001 - 10000
+            if src == "mic": vals += (v, 0)
+            elif src == "voice-call": vals += (v, v + 100)
+            else: vals += (v, v)
+        payload = struct.pack("<%dh" % (2 * FR), *vals)
+        pts = time.monotonic_ns() // 1000 - 10000      # 這一包第一個樣本被擷取的時間（約 10 ms 前）
+        conn.sendall(struct.pack(">QI", pts, len(payload)) + payload)
+        n += 1
+        if src == "mic-voice-communication" and n >= 20:
+            out("[server] INFO: end of stream")
+            conn.close()
+            bye()
+except (BrokenPipeError, ConnectionResetError):
+    if STUCK:
+        while True: time.sleep(1)
+    bye()

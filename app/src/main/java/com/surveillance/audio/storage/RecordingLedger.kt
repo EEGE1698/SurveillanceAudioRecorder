@@ -20,7 +20,7 @@ import java.io.File
  *   inFlight          = recording || publishPending || backupPending
  *     → 保留政策不得刪（流程還沒走完）
  *
- *   janitorDeletable  = !inFlight && published
+ *   janitorDeletable  = !inFlight && published（且沒有「備份失敗而保留中」的理由）
  *     → 清潔工可以刪暫存檔（別處已有副本）
  *
  * 第十三輪的錯誤：把「三個階段都結束」當成「可以刪」。
@@ -35,6 +35,9 @@ object RecordingLedger {
     private const val PREFS = "recording_ledger"
     private const val KEY = "entries"
 
+    /** 雲端備份失敗而暫留的暫存檔保留多久（自放棄那一刻起算）；期間手動同步仍可補傳。 */
+    const val BACKUP_FAILED_KEEP_MS = 7L * 24 * 60 * 60 * 1000
+
     private val lock = Any()
 
     data class Entry(
@@ -43,10 +46,22 @@ object RecordingLedger {
         val recording: Boolean,
         val publishPending: Boolean,
         val backupPending: Boolean,
-        val published: Boolean
+        val published: Boolean,
+        /**
+         * 雲端備份重試耗盡仍失敗的時間（毫秒）；0＝沒有失敗。
+         * 不再卡住保留政策（backupPending 已放掉），但暫存檔是備份唯一的來源，
+         * 先留著讓手動同步還有機會，過了 [BACKUP_FAILED_KEEP_MS] 才交給清潔工。
+         */
+        val backupFailedAt: Long = 0L
     ) {
         val inFlight: Boolean get() = recording || publishPending || backupPending
-        val janitorDeletable: Boolean get() = !inFlight && published
+        val backupFailed: Boolean get() = backupFailedAt > 0L
+
+        /** 備份失敗的保留期已過（或根本沒失敗過）。 */
+        fun backupKeepExpired(now: Long): Boolean = !backupFailed || now - backupFailedAt >= BACKUP_FAILED_KEEP_MS
+
+        /** 此刻清潔工可否刪暫存檔：流程走完、目的地已有副本，且沒有「備份失敗而保留中」的理由。 */
+        fun janitorDeletable(now: Long): Boolean = !inFlight && published && backupKeepExpired(now)
     }
 
     // ── 讀寫（皆須在 lock 內） ──
@@ -67,7 +82,8 @@ object RecordingLedger {
                     recording = o.optBoolean("r", false),
                     publishPending = o.optBoolean("p", false),
                     backupPending = o.optBoolean("b", false),
-                    published = o.optBoolean("u", false)
+                    published = o.optBoolean("u", false),
+                    backupFailedAt = o.optLong("f", 0L)
                 )
             }
             out
@@ -82,6 +98,7 @@ object RecordingLedger {
             obj.put(e.path, JSONObject().apply {
                 put("s", e.sessionTag); put("r", e.recording)
                 put("p", e.publishPending); put("b", e.backupPending); put("u", e.published)
+                if (e.backupFailed) put("f", e.backupFailedAt)
             })
         }
         val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -130,7 +147,39 @@ object RecordingLedger {
     }
 
     fun markBackedUp(context: Context, path: String) = mutate(context, durable = true) { map ->
-        map[path]?.let { map[path] = it.copy(backupPending = false) }
+        map[path]?.let { map[path] = it.copy(backupPending = false, backupFailedAt = 0L) }
+    }
+
+    /**
+     * 雲端備份重試耗盡仍失敗。
+     * 要放掉 backupPending（否則該檔永遠算「流程未走完」，保留政策不敢動它），
+     * 但**不能**標成「已備份」：舊版這裡呼叫 markBackedUp 並立刻清掉暫存檔，
+     * 雲端沒有副本、本機暫存也沒了，連手動同步都無從重試。
+     * 現在記成 backupFailed：暫存檔保留一段時間（見 StagingJanitor），手動同步成功才會轉成已備份。
+     */
+    fun markBackupGaveUp(context: Context, path: String, now: Long = System.currentTimeMillis()) =
+        mutate(context, durable = true) { map ->
+            map[path]?.let { map[path] = it.copy(backupPending = false, backupFailedAt = now) }
+        }
+
+    /**
+     * 使用者重新排入備份（手動同步）：「備份失敗」的檔案回到「備份進行中」，
+     * 保留政策在 Worker 跑完之前不得動它。沒失敗過的檔案什麼都不做、不寫盤
+     * （同步整批檔案時這會被連續呼叫很多次，而且在主執行緒上）。
+     */
+    fun markBackupRetry(context: Context, path: String) {
+        synchronized(lock) {
+            val map = load(context)
+            val e = map[path] ?: return
+            if (!e.backupFailed) return
+            map[path] = e.copy(backupPending = true, backupFailedAt = 0L)
+            save(context, map, durable = true)
+        }
+    }
+
+    /** 備份失敗而保留中的暫存檔。 */
+    fun backupFailedPaths(context: Context): List<String> = synchronized(lock) {
+        load(context).values.filter { it.backupFailed }.map { it.path }
     }
 
     fun forget(context: Context, path: String) = mutate(context, durable = false) { it.remove(path) }
@@ -162,7 +211,7 @@ object RecordingLedger {
 
     /** 未登記的檔案一律回傳 false：不知道它有沒有別處的副本，就不准刪。 */
     fun isJanitorDeletable(context: Context, path: String): Boolean = synchronized(lock) {
-        load(context)[path]?.janitorDeletable ?: false
+        load(context)[path]?.janitorDeletable(System.currentTimeMillis()) ?: false
     }
 
     fun entry(context: Context, path: String): Entry? = synchronized(lock) { load(context)[path] }

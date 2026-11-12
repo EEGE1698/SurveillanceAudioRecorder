@@ -73,6 +73,9 @@ class StorageManager(private val context: Context) {
     fun runRetentionPolicy() {
         cleanupOldRecordings()
         cleanupByStorageLimit()
+        // 雲端備份失敗而暫留的暫存檔：過了保留期就放手（目的地已有副本）
+        try { com.surveillance.audio.storage.StagingJanitor.sweepExpiredBackupFailures(context) }
+        catch (e: Exception) { Log.w(TAG, "清理備份失敗的暫存檔時出錯", e) }
     }
 
     /**

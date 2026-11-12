@@ -86,6 +86,21 @@ data class RecordingEntry(
 /** 含 .aac 的完整檔名上限（UTF-8 位元組）。Linux 檔名上限 255 位元組，留餘裕給系統自動加的「 (1)」。 */
 const val MAX_AAC_NAME_BYTES = 200
 
+/** 字串裡有沒有「落單」的代理字元（沒有配成對的 UTF-16 半個字）。成對的表情符號不算。 */
+fun hasLoneSurrogate(s: String): Boolean {
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        if (Character.isHighSurrogate(c)) {
+            if (i + 1 < s.length && Character.isLowSurrogate(s[i + 1])) { i += 2; continue }
+            return true
+        }
+        if (Character.isLowSurrogate(c)) return true
+        i++
+    }
+    return false
+}
+
 /**
  * 清洗使用者輸入的檔名並補上 .aac。
  * 拒絕空字串、路徑分隔字元、控制字元與過長名稱（避免路徑穿越與檔案系統問題）。
@@ -105,6 +120,8 @@ fun sanitizeAacName(raw: String): String? {
     // 檔名不得含路徑分隔與控制字元；冒號、問號等在部分檔案系統也不合法
     val illegal = charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|')
     if (base.any { it in illegal || it.isISOControl() }) return null
+    // 落單的代理字元（例如貼上被截斷的表情符號）編碼成 UTF-8 會變成「?」，檔案系統可能拒絕或顯示亂碼
+    if (hasLoneSurrogate(base)) return null
     val name = "$base.aac"
     if (name.toByteArray(Charsets.UTF_8).size > MAX_AAC_NAME_BYTES) return null
     return name

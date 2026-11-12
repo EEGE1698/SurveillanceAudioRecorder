@@ -23,6 +23,8 @@ object StagingJanitor {
         if (!file.exists()) { RecordingLedger.forget(context, path); return }
         val e = RecordingLedger.entry(context, path) ?: return
         if (e.inFlight) return
+        // 雲端備份沒成功：暫存檔是備份唯一的來源，先留著，手動同步還有機會；過了保留期才放手
+        if (!e.backupKeepExpired(System.currentTimeMillis())) return
         if (e.published) {
             if (file.delete()) {
                 RecordingLedger.forget(context, path)
@@ -31,6 +33,11 @@ object StagingJanitor {
         } else {
             RecordingLedger.forget(context, path)
         }
+    }
+
+    /** 把備份失敗且已過保留期的暫存檔清掉（保留政策執行時順便呼叫）。 */
+    fun sweepExpiredBackupFailures(context: Context) {
+        RecordingLedger.backupFailedPaths(context).forEach { sweepOne(context, File(it)) }
     }
 
     fun sweepAll(context: Context) {

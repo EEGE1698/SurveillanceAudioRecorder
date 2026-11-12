@@ -85,6 +85,10 @@ class SettingsActivity : AppCompatActivity() {
                 }
             }
             updateStorageFolderSummary()
+            // 檔名順序（要在下面 API 19 的提早 return 之前設定）。失敗只會讓這一項沒反應，不影響其他設定。
+            try { setupNaming() } catch (t: Throwable) {
+                android.util.Log.e("SettingsActivity", "檔名順序設定項初始化失敗", t)
+            }
             // 通話錄音區塊（要在下面 API 19 的提早 return 之前設定）
             try { setupCallRecording() } catch (t: Throwable) {
                 android.util.Log.e("SettingsActivity", "通話錄音設定區初始化失敗", t)
@@ -109,6 +113,22 @@ class SettingsActivity : AppCompatActivity() {
         override fun onResume() {
             super.onResume()
             refreshCallStatus()
+            try { updateNameSummary() } catch (_: Throwable) {}
+        }
+
+        // ───────────────────────── 檔名順序 ─────────────────────────
+
+        private fun setupNaming() {
+            findPreference<Preference>("name_template")?.setOnPreferenceClickListener {
+                activity?.let { act -> NameOrderDialog.show(act) { updateNameSummary() } }
+                true
+            }
+            updateNameSummary()
+        }
+
+        private fun updateNameSummary() {
+            val act = activity ?: return
+            findPreference<Preference>("name_template")?.summary = NameOrderDialog.summary(act)
         }
 
         // ───────────────────────── 通話錄音 ─────────────────────────

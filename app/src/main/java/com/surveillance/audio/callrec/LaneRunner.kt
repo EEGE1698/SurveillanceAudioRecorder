@@ -20,10 +20,14 @@ interface ServerProc {
     /** 未結束時回 -1。 */
     fun exitValue(): Int
     fun destroy()
+    /** 強制結束（SIGKILL）。destroy() 只送 SIGTERM；沒有實作的環境（測試用的假程序）退回一般結束。 */
+    fun destroyForcibly() { destroy() }
 }
 
 interface StreamConn {
     val input: InputStream
+    /** 對端行程的 uid；系統查不到時回 -1。 */
+    val peerUid: Int get() = -1
     fun close()
 }
 
@@ -34,6 +38,11 @@ interface LaneEnv {
     fun connect(socketName: String): StreamConn?
     fun nowMs(): Long
     fun sleep(ms: Long)
+    /**
+     * 預期的對端 uid。抽象 socket 沒有存取控制，同一台手機上的任何 App 都能連或先佔名稱；
+     * 子程序是 helper 自己啟動的，身分與 helper 相同，連上之後對不上就不能用這條連線。-1＝不檢查。
+     */
+    val expectedPeerUid: Int get() = -1
 }
 
 interface LaneListener {
@@ -70,6 +79,11 @@ class LaneRunner(
 
     private val tail = ArrayDeque<String>()
 
+    private companion object {
+        const val REAP_POLLS = 15
+        const val REAP_POLL_MS = 20L
+    }
+
     fun start() {
         val t = Thread({ run() }, "callrec-lane-$lane")
         t.isDaemon = true
@@ -90,6 +104,22 @@ class LaneRunner(
         if (p != null && p !== Thread.currentThread()) {
             try { p.join(500) } catch (_: InterruptedException) {}
         }
+        reap()
+    }
+
+    /**
+     * 確認子程序真的結束了。destroy() 只送 SIGTERM（Android 8 起），子程序可能還在收尾，
+     * 或卡在不可中斷的系統呼叫。給它最多約 0.3 秒；還活著就補一刀 SIGKILL。
+     * 這個程序以 shell 身分在收音，不能因為 App 端以為通話結束了就讓它繼續收下去。
+     * 以「次數」而不是時間計：測試用的假時鐘不會讓它卡住。
+     */
+    private fun reap() {
+        val p = proc ?: return
+        try {
+            var i = 0
+            while (p.isAlive() && i < REAP_POLLS) { env.sleep(REAP_POLL_MS); i++ }
+            if (p.isAlive()) p.destroyForcibly()
+        } catch (_: Throwable) {}
     }
 
     fun describe(): String =
@@ -122,8 +152,9 @@ class LaneRunner(
         if (p == null) { fail("無法啟動 scrcpy 子程序"); return }
         proc = p
         if (stopped) return
+        // 說明文字不帶 scid：它就是抽象 socket 名稱的一部分，寫進日誌／診斷紀錄等於把門牌號碼貼出去。
         listener.onEvent(lane, HelperProtocol.EV_STARTED,
-            "scid=${Integer.toHexString(scid)} source=${spec.source}${if (spec.dup) " dup" else ""}")
+            "source=${spec.source}${if (spec.dup) " dup" else ""}")
         startPump(p)
 
         // 連線：子程序需要時間啟動並建立抽象 socket，反覆嘗試直到逾時或子程序死亡
@@ -144,6 +175,13 @@ class LaneRunner(
             }
         }
         if (stopped || c == null) return
+        // 連上的對面必須是我們自己啟動的子程序；別的程序先佔了這個名稱就整條不用
+        val bad = PeerPolicy.mismatch(c.peerUid, env.expectedPeerUid)
+        if (bad != null) {
+            try { c.close() } catch (_: Throwable) {}
+            fail("對端身分不符，已中斷：$bad")
+            return
+        }
         conn = c
         listener.onEvent(lane, HelperProtocol.EV_CONNECTED, "")
 

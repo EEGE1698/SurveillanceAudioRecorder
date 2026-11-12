@@ -12,6 +12,7 @@ import com.surveillance.audio.SettingsManager
 import com.surveillance.audio.encoder.AacAudioEncoder
 import com.surveillance.audio.recorder.ChunkedAudioRecorder
 import com.surveillance.audio.storage.PublishQueue
+import com.surveillance.audio.storage.NameTemplate
 import com.surveillance.audio.storage.RecordingLedger
 import java.io.File
 import java.text.SimpleDateFormat
@@ -77,6 +78,8 @@ class CallController(
         var abandoned = false
         var failRecorded = false
         var lastCov: Coverage? = null
+        /** 最近一次寫進附註的「已出聲方案」。涵蓋範圍可能沒變（例如播放通道被停用、退到只錄麥克風，兩邊都是「僅本機端」）而方案換了。 */
+        var lastPlanId: String? = null
 
         // 輸出
         var pipeline: CallPipeline? = null
@@ -87,6 +90,11 @@ class CallController(
         var segStartPtsUs = 0L
         var segMs = 10 * 60_000L
         var encFails = 0
+        /** 目前沒有可用的通話檔（編碼器失效且重建失敗）：資料被丟棄，狀態文字要如實說明。 */
+        var writeFailed = false
+        var segRetryEl = 0L
+        /** 已確認出聲的方案被重新啟動（連線中斷、鎖屏恢復），新的連線還沒聽到聲音。 */
+        var reconnecting = false
 
         // 結束
         var ending = false
@@ -135,9 +143,21 @@ class CallController(
     private val voipRunnable = Runnable { voipPoll() }
     private val idleRunnable = Runnable { if (call == null) releaseHelper("閒置") }
 
+    /** 只有目前的擁有者可以寫全域通話狀態（見 CallRec.owner）。 */
+    private val isOwner: Boolean get() = CallRec.owner === this
+
     init {
+        CallRec.owner = this
         CallRec.statusProvider = { status() }
         h.postDelayed(voipRunnable, VOIP_POLL_MS)
+    }
+
+    /** 通話旗標（全域）。舊控制器延遲收尾時不得影響新控制器。 */
+    private fun publishCall(active: Boolean) {
+        if (!isOwner) return
+        CallRec.callActive = active
+        RecordingStats.inCall = active
+        if (!active) CallRec.callInfo = ""
     }
 
     // ───────────────────────── 對外入口（任何執行緒） ─────────────────────────
@@ -155,20 +175,44 @@ class CallController(
     /** 診斷報告用的即時狀態（任何執行緒）。 */
     fun status(): String = lastStatus
 
-    /** 錄音服務停止：收尾所有東西。 */
+    /**
+     * 錄音服務停止：收尾所有東西。
+     *
+     * 通話中停止：helper 通道上還在途中的封包（擷取 → Binder → 這裡，最壞約 [CallPipeline] 的延遲預算）
+     * 要等它們到齊再沖出尾段，所以和正常掛斷一樣給一段寬限，之後才拆 helper、結束執行緒。
+     * 舊版是立刻收尾，通話檔尾端最多少一個延遲預算的聲音。
+     */
     fun release() {
         if (released) return
         released = true
         h.removeCallbacksAndMessages(null)
         h.post {
-            try { call?.let { c -> if (!c.ending) beginEnding(c, immediate = true) else finishCall(c) } }
-            catch (t: Throwable) { DiagLog.log("ctl", "release 收尾例外: $t") }
-            try { releaseHelper("錄音停止") } catch (_: Throwable) {}
-            if (CallRec.statusProvider != null) CallRec.statusProvider = null
+            var waitMs = 0L
+            try {
+                val c = call
+                if (c != null) {
+                    if (!c.ending) beginEnding(c, immediate = false)
+                    if (call === c && c.ending) {
+                        waitMs = (c.finalizeAt - SystemClock.elapsedRealtime()).coerceIn(0L, END_GRACE_MS)
+                    }
+                }
+            } catch (t: Throwable) { DiagLog.log("ctl", "release 收尾例外: $t") }
+            if (waitMs > 0L) h.postDelayed({ shutdownNow() }, waitMs) else shutdownNow()
+        }
+    }
+
+    /** 在控制器執行緒上：把還沒收的通話收掉、拆 helper、清全域狀態（僅限擁有者）、結束執行緒。 */
+    private fun shutdownNow() {
+        try { call?.let { c -> finishCall(c) } }
+        catch (t: Throwable) { DiagLog.log("ctl", "release 收尾例外: $t") }
+        try { releaseHelper("錄音停止") } catch (_: Throwable) {}
+        if (isOwner) {
+            CallRec.statusProvider = null
             CallRec.callActive = false
             CallRec.callInfo = ""
-            thread.quitSafely()
+            CallRec.owner = null
         }
+        thread.quitSafely()
     }
 
     private fun post(what: String, block: () -> Unit) {
@@ -282,19 +326,28 @@ class CallController(
     private fun handleCallBegin(kind: Kind, incoming: Boolean) {
         val cur = call
         if (cur != null) {
-            if (cur.kind == kind) return
-            if (cur.kind == Kind.VOIP && kind == Kind.TELEPHONY) {
-                // 電話優先：先收掉網路電話
-                beginEnding(cur, immediate = true)
-            } else return
+            when {
+                cur.ending -> {
+                    // 前一通還在 0.5 秒的收尾寬限期，新的一通就來了（掛斷後立刻接起另一通、通話等待切換等）。
+                    // 不能當成「同一通的重複事件」忽略——那樣整通新電話都不會被錄。
+                    // 立刻把舊的收掉（最多少收尾端還在途中的不到 0.5 秒），再開始新的。
+                    DiagLog.log("ctl", "前一通還在收尾時又有新通話，提前收尾並接續")
+                    finishCall(cur)
+                }
+                cur.kind == kind -> return
+                cur.kind == Kind.VOIP && kind == Kind.TELEPHONY -> {
+                    // 電話優先：先收掉網路電話
+                    beginEnding(cur, immediate = true)
+                }
+                else -> return
+            }
         }
         cancelIdleRelease()
         val c = Call(kind, incoming)
         call = c
         laneHits.set(0, 0); laneHits.set(1, 0); anyHits.set(0)
         heardAny = false; framesSeen = false
-        CallRec.callActive = true
-        RecordingStats.inCall = true
+        publishCall(true)
         val sdk = Build.VERSION.SDK_INT
         val paused = recorder.currentState == ChunkedAudioRecorder.State.PAUSED
         val suspended = kind == Kind.TELEPHONY && guard.isSuspended()
@@ -342,9 +395,7 @@ class CallController(
 
     private fun endWithoutRecording(c: Call) {
         call = null
-        CallRec.callActive = false
-        RecordingStats.inCall = false
-        CallRec.callInfo = ""
+        publishCall(false)
         try { guard.leaveCallSection() } catch (_: Throwable) {}
         scheduleIdleRelease()
         notifyChanged()
@@ -361,7 +412,13 @@ class CallController(
     }
 
     private fun choosePlans(kind: Kind, sdk: Int): Pair<List<HelperPlan>, Boolean> {
-        if (kind == Kind.VOIP) return listOfNotNull(SourcePlanner.voipPlan(sdk)) to false
+        if (kind == Kind.VOIP) {
+            // 播放擷取（對方）與麥克風（本機）是兩條各自獨立的通道：播放擷取起不來或被停用時，
+            // 退到「只錄麥克風」的方案，而不是整個工作階段一起丟掉（舊版單一方案，播放通道一壞就兩邊都沒了）。
+            val voip = SourcePlanner.voipPlan(sdk) ?: return emptyList<HelperPlan>() to false
+            val mic = SourcePlanner.helperPlans(sdk).firstOrNull { it.id == SourcePlanner.HELPER_MIC_ID }
+            return listOfNotNull(voip, mic) to false
+        }
         val all = SourcePlanner.helperPlans(sdk)
         val ov = settings.callPlanOverride
         if (ov != "auto") {
@@ -426,6 +483,9 @@ class CallController(
     private fun keyOf(p: HelperPlan): HelperLane = p.lanes[0]
 
     private fun windowFor(c: Call, i: Int, asLast: Boolean): Long {
+        // 網路電話的播放通道沒聲音可能只是對方還沒開口（或 App 不允許被擷取）：不拿「靜音」當拒絕的理由，
+        // 只有通道真的壞掉（錯誤／停用事件）才退到後備方案。
+        if (c.kind == Kind.VOIP && i == 0 && c.plans.size > 1) return ProbePolicy.NEVER_MS
         val p = c.plans[i]
         val farEnd = p.coverage != Coverage.USER
         val isLast = asLast && i == c.plans.size - 1
@@ -460,6 +520,9 @@ class CallController(
         c.sessionId = sid
         c.planStartEl = SystemClock.elapsedRealtime()
         c.lockRetryAt = 0L
+        // 之前確認過出聲的方案被重新啟動（通道中斷、鎖屏恢復）：不拿靜音當理由翻案（對方可能只是沒說話），
+        // 但狀態文字要如實說「重新連線後還沒聽到聲音」，不能一直宣稱雙方都錄到。
+        c.reconnecting = c.accepted === plan
         judge = ProbeJudge(windowFor(c, i, asLast = true))
         activeSession = sid
         val win = windowFor(c, i, asLast = true)
@@ -594,6 +657,10 @@ class CallController(
         if (c.route == Route.HELPER) {
             // 1. 判定目前方案有沒有出聲
             val j = judge
+            if (c.reconnecting && c.sessionId != 0 && j != null && j.isAccepted()) {
+                c.reconnecting = false
+                DiagLog.log("ctl", "重新連線後再次聽到聲音")
+            }
             if (c.sessionId != 0 && j != null && c.accepted == null && c.lockRetryAt == 0L) {
                 when (j.verdict(el - c.planStartEl)) {
                     ProbeJudge.Verdict.ACCEPTED -> onAccepted(c)
@@ -618,6 +685,10 @@ class CallController(
             }
             // 4. 分段輪替
             if (c.seg != null && el - c.segStartEl >= c.segMs) rotate(c)
+            // 4b. 通話檔平安寫滿一段時間：把連續失效次數歸零（否則偶發的失效累積到上限，之後再也不換新檔）
+            if (c.encFails > 0 && c.seg != null && !c.seg!!.enc.hasFailed && el - c.segStartEl >= ENC_HEALTHY_MS) c.encFails = 0
+            // 4c. 沒有可用的通話檔（編碼器失效且重建失敗）：定期再試，儲存空間恢復或編碼器恢復就接著錄
+            if (c.seg == null && c.writeFailed && !c.ending && c.pipeline != null && el >= c.segRetryEl) retryNewSegment(c)
             // 5. 涵蓋範圍可能隨實際出聲的通道改變
             updateMeta(c)
         }
@@ -628,10 +699,21 @@ class CallController(
 
     private fun callBitrate(): Int = settings.callBitrate.coerceIn(16_000, 192_000)
 
+    /**
+     * 通話檔名。預設順序與舊版完全相同（CALL_日期_時間_通話碼_段號.aac）；使用者在設定裡調整過檔名順序就照著排。
+     * 組不出來（設定損壞等）一律退回舊格式——建立通話檔不能因為檔名而失敗。
+     */
+    private fun callFileName(ts: String, c: Call): String = try {
+        NameTemplate.format(settings.nameOrder, settings.nameLabel, settings.nameSeqPad,
+            "CALL", ts.substringBefore('_'), ts.substringAfter('_'), c.id, c.segIdx)
+    } catch (_: Throwable) {
+        "CALL_${ts}_${c.id}_${c.segIdx}.aac"
+    }
+
     private fun newSegment(c: Call): Seg? {
         return try {
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val f = File(dir, "CALL_${ts}_${c.id}_${c.segIdx}.aac")
+            val f = File(dir, callFileName(ts, c))
             val s = Seg(f)
             s.enc = AacAudioEncoder(
                 sampleRate = Scrcpy.SAMPLE_RATE,
@@ -655,20 +737,39 @@ class CallController(
         }
     }
 
-    private fun rotate(c: Call) {
+    /** @return true＝已換成新檔；false＝建立新檔失敗，維持原樣。 */
+    private fun rotate(c: Call): Boolean {
         val old = c.seg
         val ns = newSegment(c)
-        if (ns == null) { c.segStartEl = SystemClock.elapsedRealtime(); return }   // 沿用舊檔，下個分段時長再試
+        if (ns == null) { c.segStartEl = SystemClock.elapsedRealtime(); return false }   // 沿用舊檔，下個分段時長再試
         c.seg = ns
+        c.writeFailed = false
         if (old != null) closeSeg(old)
+        return true
     }
 
     private fun onSegFatal(c: Call, s: Seg, reason: String) {
         if (call !== c || c.seg !== s) return
         DiagLog.log("ctl", "通話檔編碼失效: $reason")
         c.encFails++
-        if (c.encFails <= 3 && !c.ending) rotate(c)
-        else { c.seg = null; closeSeg(s) }
+        if (c.ending) return                               // 收尾中：finishCall 會把它關掉
+        if (c.encFails <= MAX_ENC_FAILS && rotate(c)) return
+        // 換不了新檔（連續失效太多次，或建立新檔失敗）：失效的編碼器不能再當成「正在錄」——
+        // 舊版把它留在 c.seg，之後的聲音全被丟掉，狀態卻還顯示通話錄音中。
+        c.seg = null
+        c.writeFailed = true
+        c.segRetryEl = SystemClock.elapsedRealtime() + SEG_RETRY_MS
+        closeSeg(s)
+        DiagLog.log("ctl", "通話檔無法繼續寫入（連續失效 ${c.encFails} 次），每 ${SEG_RETRY_MS}ms 重試建立新檔")
+        setInfo(c)
+    }
+
+    private fun retryNewSegment(c: Call) {
+        val ns = newSegment(c)
+        if (ns == null) { c.segRetryEl = SystemClock.elapsedRealtime() + SEG_RETRY_MS; return }
+        c.seg = ns
+        c.writeFailed = false
+        DiagLog.log("ctl", "通話檔已恢復寫入")
     }
 
     /** 關閉一個通話檔。整通電話都沒有出過聲就刪掉：一個全零的檔案只會讓人誤以為有錄到。 */
@@ -685,6 +786,13 @@ class CallController(
     }
 
     private fun coverageOf(c: Call): Coverage {
+        // 網路電話：兩條通道（播放＝對方、麥克風＝本機）各自有沒有出聲才算數，不看方案宣稱涵蓋什麼，
+        // 也不必等「播放通道出聲」這個接受條件——播放被 App／系統擋下時，麥克風那條照樣該被如實標成「僅本機端」。
+        if (c.kind == Kind.VOIP && (c.accepted == null || c.accepted?.id == "h:voip")) {
+            val a = laneHits.get(0) >= 2
+            val b = laneHits.get(1) >= 2
+            return when { a && b -> Coverage.BOTH; a -> Coverage.REMOTE; b -> Coverage.USER; else -> Coverage.UNKNOWN }
+        }
         val p = c.accepted ?: return Coverage.UNKNOWN
         return when (p.id) {
             "h:call" -> Coverage.BOTH
@@ -705,9 +813,12 @@ class CallController(
     private fun updateMeta(c: Call) {
         val s = c.seg ?: return
         val cov = coverageOf(c)
-        if (cov == c.lastCov) return
+        val planId = c.accepted?.id ?: ""
+        // 涵蓋範圍與方案各自獨立判定（網路電話的涵蓋範圍看各通道實際出聲），任一個變了都要更新附註
+        if (cov == c.lastCov && planId == c.lastPlanId) return
         c.lastCov = cov
-        CallMeta.put(app, s.file.name, cov, c.accepted?.id ?: "")
+        c.lastPlanId = planId
+        CallMeta.put(app, s.file.name, cov, planId)
     }
 
     // ───────────────────────── 環境錄音（App 內來源鏈／只切標） ─────────────────────────
@@ -781,9 +892,7 @@ class CallController(
             } catch (_: Throwable) {}
         }
         call = null
-        CallRec.callActive = false
-        RecordingStats.inCall = false
-        CallRec.callInfo = ""
+        publishCall(false)
         lastInfo = ""
         try { guard.leaveCallSection() } catch (_: Throwable) {}
         lastStatus = "上一通：${c.kind} 路徑=${c.route} 方案=${c.accepted?.id ?: "無"} 放棄helper=${c.abandoned} " +
@@ -799,8 +908,12 @@ class CallController(
         val base = when (c.route) {
             Route.HELPER -> {
                 val p = c.accepted
+                val cov = coverageOf(c)
                 when {
+                    c.writeFailed -> "通話中 · 通話檔寫入失敗（這段沒有被錄下來）"
+                    p != null && c.reconnecting -> "通話錄音中 · 重新連線後尚未聽到聲音"
                     p != null -> "通話錄音中 · " + CallMetaCodec.label(coverageOf(c)).ifEmpty { "已收到聲音" }
+                    c.kind == Kind.VOIP && cov != Coverage.UNKNOWN -> "通話錄音中 · " + CallMetaCodec.label(cov)
                     c.lockSeen && !framesSeen -> "通話中 · 請解鎖螢幕才能錄到雙方"
                     c.planIdx >= 0 -> "通話中 · 偵測錄音來源（${c.planIdx + 1}/${c.plans.size}）"
                     else -> "通話中"
@@ -809,7 +922,8 @@ class CallController(
             Route.AMBIENT -> if (c.legacy) "通話中 · 環境錄音" else "通話中 · 環境錄音（嘗試通話音源）"
             Route.NONE -> "通話中"
         }
-        return if (c.route == Route.HELPER && c.abandoned) "$base（已同時改錄環境音）" else base
+        // 只有電話才會在放棄 helper 時把環境錄音切成通話段；網路電話放棄後環境錄音本來就一直在錄，不是「改錄」
+        return if (c.kind == Kind.TELEPHONY && c.route == Route.HELPER && c.abandoned) "$base（已同時改錄環境音）" else base
     }
 
     private var lastStatusAt = 0L
@@ -820,12 +934,16 @@ class CallController(
         if (el - lastStatusAt >= 1000L) { lastStatusAt = el; buildStatus(c) }
         if (info != lastInfo) {
             lastInfo = info
-            CallRec.callInfo = info
+            if (isOwner) CallRec.callInfo = info
             notifyChanged()
         }
     }
 
-    private fun notifyChanged() { try { onChanged?.invoke() } catch (_: Throwable) {} }
+    private fun notifyChanged() {
+        // 服務已停止：不再回呼（舊版收尾期間的回呼會讓已停止的服務又發一次狀態廣播／通知）
+        if (released) return
+        try { onChanged?.invoke() } catch (_: Throwable) {}
+    }
 
     private fun buildStatus(c: Call) {
         val el = SystemClock.elapsedRealtime()
@@ -839,7 +957,10 @@ class CallController(
                 .append(" 已出聲=").append(c.accepted?.id ?: "無")
                 .append(" 放棄helper=").append(c.abandoned)
                 .append(" 重啟=").append(c.restarts)
-                .append(" 鎖屏重試=").append(c.lockRetries).append('\n')
+                .append(" 鎖屏重試=").append(c.lockRetries)
+                .append(" 重新連線中=").append(c.reconnecting)
+                .append(" 寫入失敗=").append(c.writeFailed)
+                .append(" 編碼失效=").append(c.encFails).append('\n')
             sb.append("通道出聲次數 L0=").append(laneHits.get(0)).append(" L1=").append(laneHits.get(1))
                 .append(" 收到封包=").append(framesSeen).append('\n')
             c.pipeline?.let { sb.append(it.stats()).append('\n') }
@@ -884,7 +1005,17 @@ class CallController(
         private const val TICK_SLOW_MS = 1000L
         private const val BIND_TIMEOUT_MS = 4000L
         private const val IDLE_RELEASE_MS = 3 * 60_000L
-        private const val END_GRACE_MS = 500L
+        /**
+         * 通話結束後多等多久才沖出尾段、停止通道：要涵蓋管線的延遲預算（[CallPipeline] 800ms）再加一個計時週期，
+         * 否則在途中的封包比寬限晚到、尾端的聲音就被丟掉。舊值 500ms 小於延遲預算。
+         */
+        private const val END_GRACE_MS = 900L
+        /** 通話檔編碼失效且重建失敗時，每隔多久再試著建立新檔。 */
+        private const val SEG_RETRY_MS = 5_000L
+        /** 一個通話檔平安寫滿這麼久，就把「連續失效次數」歸零。 */
+        private const val ENC_HEALTHY_MS = 60_000L
+        /** 連續失效幾次以內立刻換新檔；超過就改成每 [SEG_RETRY_MS] 試一次。 */
+        private const val MAX_ENC_FAILS = 3
         private const val LOCK_RETRY_MS = 3000L
         private const val MAX_LOCK_RETRIES = 60
         private const val LOCK_ABANDON_MS = 8000L
