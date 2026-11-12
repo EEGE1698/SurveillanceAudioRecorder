@@ -43,6 +43,9 @@ class SurveillanceApp : Application() {
         } catch (e: Exception) { Log.e("SurveillanceApp", "帳本調解失敗", e) }
         try { StorageManager(this).reconcileStaleActiveFiles() }
         catch (e: Exception) { Log.e("SurveillanceApp", "調解殘留標記失敗", e) }
+        // 通話錄音：還原診斷歷史、結算「上次是否死在通話處理中」（防當機迴圈）。附加功能，失敗不影響 App。
+        try { com.surveillance.audio.callrec.CallRec.init(this) }
+        catch (t: Throwable) { Log.e("SurveillanceApp", "通話錄音初始化失敗", t) }
     }
 
     companion object { const val CHANNEL_ID = "audio_recorder_channel" }

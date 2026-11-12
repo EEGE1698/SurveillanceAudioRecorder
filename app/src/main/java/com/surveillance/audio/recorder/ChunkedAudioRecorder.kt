@@ -12,6 +12,17 @@ import com.surveillance.audio.AudioRouteManager
 import com.surveillance.audio.CircularPcmBuffer
 import com.surveillance.audio.Compat
 import com.surveillance.audio.RecordingStats
+import com.surveillance.audio.callrec.AndroidSource
+import com.surveillance.audio.callrec.CallMeta
+import com.surveillance.audio.callrec.CallRec
+import com.surveillance.audio.callrec.ChainRequest
+import com.surveillance.audio.callrec.Coverage
+import com.surveillance.audio.callrec.DiagLog
+import com.surveillance.audio.callrec.InputChain
+import com.surveillance.audio.callrec.PcmConvert
+import com.surveillance.audio.callrec.PcmFormatConverter
+import com.surveillance.audio.callrec.ProbeJudge
+import com.surveillance.audio.callrec.SourcePlanner
 import com.surveillance.audio.storage.AppPrivateStore
 import com.surveillance.audio.storage.StoreFactory
 import com.surveillance.audio.storage.PendingPublisher
@@ -49,7 +60,29 @@ class ChunkedAudioRecorder(private val context: Context) {
     private val rotateMutex = Mutex()
     private val settings = SettingsManager(context)
 
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
+
+    // ── 通話來源鏈（第十八輪） ──
+    // 通話期間「環境錄音」的輸入可以依序換成 VOICE_CALL／MIC／VOICE_RECOGNITION…（見 InputChain）。
+    // 這些欄位除 chainState 外都只由錄音迴圈執行緒讀寫；chainState 另供計時器執行緒讀判定。
+    private sealed class InputCmd {
+        class UseChain(val req: ChainRequest) : InputCmd()
+        object Restore : InputCmd()
+    }
+    private val pendingInput = java.util.concurrent.atomic.AtomicReference<InputCmd?>(null)
+    private val advanceRequested = AtomicBoolean(false)
+    @Volatile private var chainState: InputChain? = null
+    /** 來源鏈自己開的 AudioRecord（需要在通話結束時換回一般麥克風）。 */
+    private var chainOwnsRecord = false
+    private var acceptNotified = false
+    /** 來源格式與 session 不同時的讀取緩衝與轉換器（null = 直接讀進 frameBuf）。 */
+    private var rawBuf: ByteArray? = null
+    private var conv: PcmFormatConverter? = null
+    private var frameBuf = ByteArray(0)
+    private var baseFrameBytes = 0
+    private var routeMgr: AudioRouteManager? = null
+    @Volatile private var callCoverage = Coverage.UNKNOWN
+    @Volatile private var callPlanId = ""
 
     @Volatile private var currentEncoder: AacAudioEncoder? = null
     @Volatile private var currentEncoderStartSamples = 0L
@@ -151,6 +184,10 @@ class ChunkedAudioRecorder(private val context: Context) {
         sessMono = settings.isMono
         sessBitrate = settings.bitrate
         segmentTag = "REC"; inCall = false; silenceDetector.reset(); callSilenceWarned = false
+        chainState = null; pendingInput.set(null); advanceRequested.set(false)
+        chainOwnsRecord = false; acceptNotified = false; rawBuf = null; conv = null
+        callCoverage = Coverage.UNKNOWN; callPlanId = ""
+        routeMgr = routeManager
         segmentStartMs = android.os.SystemClock.elapsedRealtime()
         shouldRotate.set(false)
         RecordingStats.reset(sessSampleRate)
@@ -211,12 +248,37 @@ class ChunkedAudioRecorder(private val context: Context) {
                         if (!isPaused && android.os.SystemClock.elapsedRealtime() - segmentStartMs >= segmentMillis) {
                             shouldRotate.set(true)
                         }
+                        // 通話來源鏈：目前候選在判定窗口內一直是全零 → 要求換下一個。
+                        // read() 可能阻塞（VOICE_* 沒聲音時不一定會送資料），所以停掉 AudioRecord 把它踢醒，
+                        // 由錄音迴圈接手換來源。已出過聲的候選不翻案；暫停中不判定（暫停時資料被丟棄，聽不到聲音）。
+                        val ch = chainState
+                        if (ch != null && !isPaused && ch.accepted == null &&
+                            ch.verdict() == ProbeJudge.Verdict.REJECTED &&
+                            advanceRequested.compareAndSet(false, true)) {
+                            try { audioRecord?.stop() } catch (_: Throwable) {}
+                        }
                     }
                 }
 
-                val buffer = ByteArray(minBufferSize * 2)
+                baseFrameBytes = minBufferSize * 2
+                frameBuf = ByteArray(baseFrameBytes)
                 while (isRunning.get() && isActive && myGen == generation.get()) {
-                    val read = audioRecord?.read(buffer, 0, buffer.size) ?: -1
+                    // 通話來源鏈：套用「通話開始／結束」與「換下一個候選」。沒有通話時這裡不做任何事。
+                    if (inputChangePending()) processInputChanges()
+                    val buffer = frameBuf
+                    val raw = rawBuf
+                    val rec = audioRecord
+                    val read: Int = if (raw == null) {
+                        rec?.read(buffer, 0, buffer.size) ?: -1
+                    } else {
+                        // 來源格式與 session 不同（例如 VOICE_CALL 只支援 8k 單聲道）：讀進 raw，轉成 session 格式再往下走
+                        val n = rec?.read(raw, 0, raw.size) ?: -1
+                        val cv = conv
+                        if (n > 0 && cv != null) cv.convert(raw, 0, n, buffer, 0) else n
+                    }
+                    // 計時器要求換候選時會 stop() 目前的 AudioRecord 來踢醒阻塞中的 read，
+                    // 這次回來的錯誤碼不能算進「連續讀取失敗」次數；資料（若有）丟棄一批，影響約 40ms。
+                    if (inputChangePending()) continue
                     when (read) {
                         AudioRecord.ERROR_INVALID_OPERATION, AudioRecord.ERROR_BAD_VALUE -> {
                             // 不可裸 continue：若硬體持續回錯，會變成無延遲熱迴圈，
@@ -242,8 +304,7 @@ class ChunkedAudioRecorder(private val context: Context) {
                             retryCount++
                             safeReleaseAudioRecord()
                             try {
-                                initAudioRecord(routeManager?.getCurrentSource())
-                                audioRecord?.startRecording()
+                                reopenActiveInput(routeManager)
                             } catch (e: Exception) {
                                 Log.e(TAG, "重建失敗", e); broadcastError("麥克風重設失敗"); isRunning.set(false); break
                             }
@@ -279,10 +340,23 @@ class ChunkedAudioRecorder(private val context: Context) {
                     RecordingStats.level = peak
                     RecordingStats.recordedSamples = totalSamples
                     RecordingStats.segment = chunkIndex
+                    val ch = chainState
+                    if (ch != null) {
+                        // 來源鏈的判定要精確（全零 vs. 很小聲），用逐樣本峰值而不是上面的抽樣值
+                        ch.onBatch(PcmConvert.peak(buffer, 0, read))
+                        if (!acceptNotified) {
+                            val acc = ch.accepted
+                            if (acc != null) { acceptNotified = true; onChainAccepted(acc.coverage, acc.id) }
+                        }
+                    }
                     // 通話中靜音偵測：一般（非系統預載）App 在通話中，麥克風串流會被系統靜音，
                     // 讀回來是「全零」。連續數秒全零即提醒，避免使用者以為有錄到卻一片空白；
                     // 聲音恢復就解除狀態（舊版旗標只升不降，畫面會一直卡在「疑似靜音」）。
-                    if (inCall) {
+                    // 探測中（還沒出過聲、也還不是最後一個候選）的全零是預期內的，不算「被系統靜音」。
+                    val probing = ch != null && ch.accepted == null && ch.current?.isLast != true
+                    if (inCall && probing) {
+                        silenceDetector.reset(); RecordingStats.silenced = false
+                    } else if (inCall) {
                         val frameMs = samplesInRead * 1000L / sessSampleRate
                         when (silenceDetector.onFrame(peak, frameMs)) {
                             true -> {
@@ -369,6 +443,183 @@ class ChunkedAudioRecorder(private val context: Context) {
         else Log.w(TAG, "未找到指定裝置 $targetType，使用預設")
     }
 
+    // ───────────────────────── 通話來源鏈（錄音迴圈執行緒） ─────────────────────────
+
+    private fun inputChangePending(): Boolean = advanceRequested.get() || pendingInput.get() != null
+
+    /** 套用待處理的輸入變更。只在錄音迴圈執行緒呼叫（AudioRecord 只由它操作）。 */
+    private fun processInputChanges() {
+        try {
+            when (val cmd = pendingInput.getAndSet(null)) {
+                is InputCmd.UseChain -> beginChain(cmd.req)
+                is InputCmd.Restore -> endChain()
+                null -> Unit
+            }
+            if (advanceRequested.compareAndSet(true, false)) advanceChain()
+        } catch (t: Throwable) {
+            // 來源鏈是附加功能：任何失敗都退回一般麥克風，不能連累環境錄音
+            DiagLog.log("chain", "來源鏈處理例外，退回麥克風: $t")
+            dropChainToMic()
+        }
+    }
+
+    private fun beginChain(req: ChainRequest) {
+        val ch = InputChain(req, SourcePlanner.formatCandidates(sessSampleRate, sessMono)) {
+            android.os.SystemClock.elapsedRealtime()
+        }
+        chainState = ch
+        acceptNotified = false
+        silenceDetector.reset(); RecordingStats.silenced = false
+        val first = ch.nextChoice()
+        if (first == null) { dropChainToMic(); return }
+        // 第一個候選就是 session 格式的麥克風：沿用目前的串流，不重開（重開會漏掉約 100ms）
+        if (first.candidate.source == AndroidSource.MIC && first.rate == sessSampleRate && first.mono == sessMono &&
+            audioRecord != null && !chainOwnsRecord) {
+            ch.opened(first)
+            DiagLog.log("chain", "沿用現有麥克風串流：" + ch.describe())
+            return
+        }
+        openNextCandidate(ch, first)
+    }
+
+    /** 從 [start]（或下一個）開始逐一嘗試，打得開就停；全部打不開就退回一般麥克風。 */
+    private fun openNextCandidate(ch: InputChain, start: InputChain.Choice?) {
+        var choice = start ?: ch.nextChoice()
+        while (choice != null) {
+            safeReleaseAudioRecord()
+            val rec = openRecord(choice)
+            if (rec != null) {
+                audioRecord = rec
+                chainOwnsRecord = true
+                configureConverter(choice, rec)
+                ch.opened(choice)
+                silenceDetector.reset(); RecordingStats.silenced = false
+                DiagLog.log("chain", "已開啟 ${choice.candidate.id}@${choice.rate}Hz/${if (choice.mono) "單" else "雙"}聲道" +
+                    "（候選 ${choice.index + 1}/${ch.size}${if (choice.isLast) "，最後一個" else ""}）")
+                return
+            }
+            DiagLog.log("chain", "打不開 ${choice.candidate.id}@${choice.rate}Hz/${if (choice.mono) "單" else "雙"}聲道")
+            choice = ch.nextChoice()
+        }
+        DiagLog.log("chain", "來源鏈用盡，退回一般麥克風")
+        dropChainToMic()
+    }
+
+    private fun advanceChain() {
+        val ch = chainState ?: return
+        if (ch.accepted != null) return
+        DiagLog.log("chain", "${ch.current?.candidate?.id ?: "?"} 窗口內沒有聲音，換下一個")
+        ch.skipCandidate()
+        openNextCandidate(ch, null)
+    }
+
+    /** 通話結束：換回一般麥克風（若來源鏈自己開過串流）。 */
+    private fun endChain() {
+        val owned = chainOwnsRecord
+        chainState = null
+        acceptNotified = false
+        if (owned) dropChainToMic()
+        else { rawBuf = null; conv = null }
+    }
+
+    /** 放棄來源鏈，換回 session 格式的一般麥克風。連麥克風都開不了則視同致命。 */
+    private fun dropChainToMic() {
+        chainState = null
+        chainOwnsRecord = false
+        acceptNotified = false
+        rawBuf = null; conv = null
+        if (frameBuf.size != baseFrameBytes) frameBuf = ByteArray(baseFrameBytes)
+        safeReleaseAudioRecord()
+        try {
+            initAudioRecord(routeMgr?.getCurrentSource())
+            audioRecord?.startRecording()
+        } catch (e: Exception) {
+            Log.e(TAG, "換回麥克風失敗", e)
+            DiagLog.log("chain", "換回麥克風失敗: $e")
+            broadcastError("麥克風重設失敗")
+            isRunning.set(false)
+        }
+    }
+
+    /** DEAD_OBJECT 之後重建：來源鏈使用中就重開目前候選，打不開才退回麥克風。 */
+    private fun reopenActiveInput(routeManager: AudioRouteManager?) {
+        val ch = chainState
+        val cur = ch?.current
+        if (ch != null && cur != null && chainOwnsRecord) {
+            val rec = openRecord(cur)
+            if (rec != null) {
+                audioRecord = rec
+                configureConverter(cur, rec)
+                return
+            }
+            DiagLog.log("chain", "重建時打不開 ${cur.candidate.id}，退回麥克風")
+            chainState = null; chainOwnsRecord = false; rawBuf = null; conv = null
+            if (frameBuf.size != baseFrameBytes) frameBuf = ByteArray(baseFrameBytes)
+        }
+        initAudioRecord(routeManager?.getCurrentSource())
+        audioRecord?.startRecording()
+    }
+
+    /**
+     * 開啟並啟動一個候選的 AudioRecord。任何失敗（含 Error）都回 null：
+     * 某些裝置對不支援的來源／格式組合會直接丟例外。
+     */
+    private fun openRecord(c: InputChain.Choice): AudioRecord? {
+        var rec: AudioRecord? = null
+        try {
+            val cfg = if (c.mono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+            val min = AudioRecord.getMinBufferSize(c.rate, cfg, AudioFormat.ENCODING_PCM_16BIT)
+            if (min <= 0) return null
+            rec = AudioRecord(c.candidate.source, c.rate, cfg, AudioFormat.ENCODING_PCM_16BIT, min * 2)
+            if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return null }
+            // 指定輸入裝置只對一般麥克風類來源有意義；VOICE_CALL 走電信路徑，不能指定
+            if (c.candidate.source != AndroidSource.VOICE_CALL) {
+                try { applyPreferredDevice(rec, routeMgr?.getCurrentSource()) } catch (_: Throwable) {}
+            }
+            rec.startRecording()
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) { rec.release(); return null }
+            return rec
+        } catch (t: Throwable) {
+            DiagLog.log("chain", "開啟例外 ${c.candidate.id}: $t")
+            try { rec?.release() } catch (_: Throwable) {}
+            return null
+        }
+    }
+
+    /** 來源格式與 session 不同就要轉換；緩衝依來源的最小緩衝配置。 */
+    private fun configureConverter(c: InputChain.Choice, rec: AudioRecord) {
+        if (c.rate == sessSampleRate && c.mono == sessMono) {
+            rawBuf = null; conv = null
+            if (frameBuf.size != baseFrameBytes) frameBuf = ByteArray(baseFrameBytes)
+            return
+        }
+        val cfg = if (c.mono) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val min = AudioRecord.getMinBufferSize(c.rate, cfg, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(1024)
+        val raw = ByteArray(min * 2)
+        val cv = PcmFormatConverter(c.rate, if (c.mono) 1 else 2, sessSampleRate, sessChannels)
+        rawBuf = raw
+        conv = cv
+        frameBuf = ByteArray(maxOf(baseFrameBytes, cv.maxOutBytes(raw.size)))
+    }
+
+    /** 候選第一次出聲：記下涵蓋範圍，並補寫到目前這個通話檔的附註。 */
+    private fun onChainAccepted(cov: Coverage, id: String) {
+        callCoverage = cov
+        callPlanId = id
+        DiagLog.log("chain", "$id 已確認出聲（涵蓋=${cov}）")
+        val f = lastFile ?: return
+        val nm = f.name
+        scope.launch { CallMeta.put(context, nm, cov, id) }
+    }
+
+    /** 通話結束時把這通電話的結果寫進學習紀錄。 */
+    private fun learnApp(ch: InputChain) {
+        try {
+            DiagLog.log("chain", "通話結束：" + ch.describe())
+            CallRec.learner(context).record("app", ch.accepted?.id, SourcePlanner.APP_MIC_ID)
+        } catch (t: Throwable) { DiagLog.log("chain", "學習紀錄失敗: $t") }
+    }
+
     fun getAudioRecord(): AudioRecord? = audioRecord
 
     /**
@@ -396,46 +647,63 @@ class ChunkedAudioRecorder(private val context: Context) {
      */
     fun pause() {
         if (!isRunning.get()) return
-        commands?.trySend(Cmd.PAUSE)
+        commands?.trySend(Cmd.Pause)
     }
 
     fun resume() {
         if (!isRunning.get()) return
-        commands?.trySend(Cmd.RESUME)
+        commands?.trySend(Cmd.Resume)
     }
 
-    private enum class Cmd { PAUSE, RESUME, CALL_BEGIN, CALL_END }
+    private sealed class Cmd {
+        object Pause : Cmd()
+        object Resume : Cmd()
+        class CallBegin(val chain: ChainRequest?) : Cmd()
+        object CallEnd : Cmd()
+    }
 
     /**
      * 通話開始／結束。與 pause/resume 走同一命令通道，
      * 確保「切換檔名前綴 + 分段輪替」在 rotateMutex 內原子完成，
      * 不與錄音迴圈的分段輪替或暫停互相插隊。
      */
-    fun onCallBegin() { if (isRunning.get()) commands?.trySend(Cmd.CALL_BEGIN) }
-    fun onCallEnd() { if (isRunning.get()) commands?.trySend(Cmd.CALL_END) }
+    /**
+     * @param chain 通話期間環境錄音的輸入來源鏈（舊機：VOICE_CALL→MIC→…；Android 10+：無障礙的 VOICE_RECOGNITION）。
+     *              null＝維持一般麥克風（與第十七輪相同，只切標為 CALL）。
+     */
+    fun onCallBegin(chain: ChainRequest? = null) { if (isRunning.get()) commands?.trySend(Cmd.CallBegin(chain)) }
+    fun onCallEnd() { if (isRunning.get()) commands?.trySend(Cmd.CallEnd) }
 
     /** 呼叫端必須持有 rotateMutex。 */
     private suspend fun applyCommand(cmd: Cmd) {
         if (!isRunning.get()) return
         when (cmd) {
-            Cmd.CALL_BEGIN -> {
+            is Cmd.CallBegin -> {
                 if (inCall) return
                 inCall = true; RecordingStats.inCall = true
                 silenceDetector.reset(); callSilenceWarned = false; RecordingStats.silenced = false
+                callCoverage = Coverage.UNKNOWN; callPlanId = ""
                 // 通話段獨立成檔（CALL_ 前綴）。暫停中則只改前綴，恢復時才開新檔。
                 segmentTag = "CALL"
                 if (!isPaused) rotateEncoderInternal()
-                Log.i(TAG, "通話開始：環境錄音切為獨立分段 (CALL)")
+                // 先有 CALL 檔、再換來源；來源由錄音迴圈在下一輪套用（AudioRecord 只有迴圈執行緒碰）
+                cmd.chain?.let { pendingInput.set(InputCmd.UseChain(it)) }
+                Log.i(TAG, "通話開始：環境錄音切為獨立分段 (CALL)" + (cmd.chain?.let { "，來源鏈 ${it.candidates.size} 個候選" } ?: ""))
+                DiagLog.log("rec", "通話開始：CALL 分段；來源鏈=" + (cmd.chain?.candidates?.joinToString(">") { it.id } ?: "無"))
             }
-            Cmd.CALL_END -> {
+            is Cmd.CallEnd -> {
                 if (!inCall) return
                 inCall = false; RecordingStats.inCall = false
                 silenceDetector.reset(); callSilenceWarned = false; RecordingStats.silenced = false
                 segmentTag = "REC"
+                // 學習：記下這通電話中哪個來源真的出過聲（下次直接用，省下探測時間）
+                chainState?.let { learnApp(it) }
+                if (chainState != null) pendingInput.set(InputCmd.Restore)
                 if (!isPaused) rotateEncoderInternal()
                 Log.i(TAG, "通話結束：環境錄音恢復一般分段 (REC)")
+                DiagLog.log("rec", "通話結束：恢復 REC 分段")
             }
-            Cmd.PAUSE -> {
+            is Cmd.Pause -> {
                 if (isPaused) return
                 isPaused = true
                 currentState = State.PAUSED
@@ -449,10 +717,12 @@ class ChunkedAudioRecorder(private val context: Context) {
                 f?.let { enqueueIfValid(it) }
                 Log.d(TAG, "已暫停錄音")
             }
-            Cmd.RESUME -> {
+            is Cmd.Resume -> {
                 if (!isPaused) return
                 // 先建好 encoder 再解除暫停，錄音迴圈恢復時 encoder 已就緒
                 rotateEncoderInternal(allowWhilePaused = true)
+                // 暫停期間資料被丟棄、來源鏈聽不到聲音；判定時鐘要從恢復重新算，否則一恢復就被誤判全零
+                chainState?.let { ch -> if (ch.accepted == null) ch.current?.let { ch.opened(it) } }
                 isPaused = false
                 currentState = State.RECORDING
                 Log.d(TAG, "已恢復錄音")
@@ -646,6 +916,11 @@ class ChunkedAudioRecorder(private val context: Context) {
         val oldFile = lastFile
         currentEncoder = newEncoder
         lastFile = newFile
+        if (segmentTag == "CALL") {
+            // 通話檔附註（涵蓋範圍／方案）：歷史清單據此顯示「雙方／僅本機端」。背景寫入，不卡錄音。
+            val nm = newFile.name; val cov = callCoverage; val pl = callPlanId
+            scope.launch { CallMeta.put(context, nm, cov, pl) }
+        }
         currentEncoderStartSamples = totalSamples
         chunkIndex++
         RecordingStats.segment = chunkIndex
@@ -720,6 +995,8 @@ class ChunkedAudioRecorder(private val context: Context) {
             if (bmFile != null) try { bmDone?.invoke(true, bmFile) } catch (_: Exception) {}
             bookmarkBusy.set(false)
 
+            chainState = null
+            pendingInput.set(null)
             safeReleaseAudioRecord()
             streamingServer = null
             // 只清自己這個 session 的錄製中標記。

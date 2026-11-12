@@ -8,6 +8,7 @@ import android.widget.TextView
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import com.surveillance.audio.callrec.CallMetaCodec
 import com.surveillance.audio.storage.RecordingEntry
 import java.text.SimpleDateFormat
 import java.util.*
@@ -19,6 +20,14 @@ class RecordAdapter(
     private val onDelete: (RecordingEntry) -> Unit,
     private val onRename: (RecordingEntry) -> Unit = {}
 ) : ListAdapter<RecordingEntry, RecordAdapter.VH>(Diff()) {
+
+    /** 通話檔附註（涵蓋範圍），由 Activity 在背景載入後設定。 */
+    private var callMeta: Map<String, CallMetaCodec.Meta> = emptyMap()
+
+    /** 是否為通話檔：檔名以 CALL_ 開頭，或在附註表中（使用者改名後仍歸在通話）。 */
+    fun isCall(entry: RecordingEntry): Boolean = entry.name.startsWith("CALL_") || callMeta.containsKey(entry.name)
+
+    fun setCallMeta(meta: Map<String, CallMetaCodec.Meta>) { callMeta = meta; notifyDataSetChanged() }
 
     class VH(view: View) : RecyclerView.ViewHolder(view) {
         val name: TextView = view.findViewById(R.id.tvFileName)
@@ -35,7 +44,11 @@ class RecordAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         val entry = getItem(position)
         // 「待發布」只是顯示用的標記，不寫進檔名（檔名本身可能含任何字，不能拿來判斷狀態）
-        holder.name.text = if (entry.pending) entry.name + "（待發布）" else entry.name
+        val call = isCall(entry)
+        val cover = if (call) callMeta[entry.name]?.let { CallMetaCodec.label(it.coverage) }.orEmpty() else ""
+        holder.name.text = (if (call) "☎ " else "") + entry.name +
+            (if (cover.isNotEmpty()) "　[$cover]" else "") +
+            (if (entry.pending) "（待發布）" else "")
         holder.size.text = String.format(Locale.getDefault(), "%.2f MB", entry.sizeMb)
         holder.date.text = SimpleDateFormat("MM/dd HH:mm", Locale.getDefault())
             .format(Date(entry.lastModified))

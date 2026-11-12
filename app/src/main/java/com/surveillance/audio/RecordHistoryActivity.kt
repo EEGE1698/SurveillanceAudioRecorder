@@ -9,6 +9,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.floatingactionbutton.FloatingActionButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.surveillance.audio.callrec.CallMeta
 import com.surveillance.audio.storage.RecordingEntry
 import com.surveillance.audio.storage.RecordingLedger
 import com.surveillance.audio.storage.StoreFactory
@@ -20,6 +22,11 @@ class RecordHistoryActivity : AppCompatActivity() {
     private lateinit var adapter: RecordAdapter
     private lateinit var fabSync: FloatingActionButton
     private var tvLocation: TextView? = null
+    /** 清單篩選：0 全部、1 環境錄音、2 通話。 */
+    private var filterMode = 0
+    private var allEntries: List<RecordingEntry> = emptyList()
+    private var pendingCount = 0
+    private var locationDesc = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,6 +51,15 @@ class RecordHistoryActivity : AppCompatActivity() {
             onRename = { renameEntry(it) }
         )
         recyclerView.adapter = adapter
+        findViewById<MaterialButtonToggleGroup>(R.id.toggleFilter).addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            filterMode = when (checkedId) {
+                R.id.btnFilterAmbient -> 1
+                R.id.btnFilterCall -> 2
+                else -> 0
+            }
+            applyFilter()
+        }
         fabSync.setOnClickListener { syncAllPending() }
         loadRecordings()
     }
@@ -69,13 +85,30 @@ class RecordHistoryActivity : AppCompatActivity() {
                               .map { it.copy(pending = true) }
             val all = (published + pending).sortedByDescending { it.lastModified }
             val desc = StoreFactory.effectiveDescription(this)
+            val meta = try { CallMeta.all(this) } catch (_: Throwable) { emptyMap() }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                adapter.submitList(all)
-                tvLocation?.text = "存放位置：$desc" +
-                    (if (pending.isNotEmpty()) "　|　${pending.size} 個待發布" else "")
+                allEntries = all
+                pendingCount = pending.size
+                locationDesc = desc
+                adapter.setCallMeta(meta)
+                applyFilter()
             }
         }.start()
+    }
+
+    /** 依分頁篩選後顯示。篩選只影響顯示，不動檔案。 */
+    private fun applyFilter() {
+        val shown = when (filterMode) {
+            1 -> allEntries.filter { !adapter.isCall(it) }
+            2 -> allEntries.filter { adapter.isCall(it) }
+            else -> allEntries
+        }
+        adapter.submitList(shown)
+        val label = when (filterMode) { 1 -> "環境錄音"; 2 -> "通話"; else -> "全部" }
+        tvLocation?.text = "存放位置：$locationDesc" +
+            (if (pendingCount > 0) "　|　$pendingCount 個待發布" else "") +
+            "　|　$label ${shown.size} 個"
     }
 
     /**
@@ -120,6 +153,7 @@ class RecordHistoryActivity : AppCompatActivity() {
                     val store = if (entry.pending) StoreFactory.staging(this) else StoreFactory.create(this)
                     val ok = store.delete(entry)
                     if (ok) entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
+                    if (ok) CallMeta.remove(this, entry.name)
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, if (ok) "已刪除" else "刪除失敗", Toast.LENGTH_SHORT).show()
@@ -196,6 +230,8 @@ class RecordHistoryActivity : AppCompatActivity() {
                     if (result?.file != null && entry.file != null) {
                         RecordingLedger.rename(this, entry.file!!.absolutePath, result.file!!.absolutePath)
                     }
+                    // 通話檔的附註（雙方／僅本機端）跟著改名，也才不會掉出「通話」分頁
+                    if (result != null) CallMeta.rename(this, entry.name, result.name)
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this,

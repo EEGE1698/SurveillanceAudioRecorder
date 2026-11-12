@@ -11,4 +11,6 @@
 <string name="source_builtin">本機麥克風</string><string name="source_bluetooth">藍牙耳機</string><string name="source_wired">有線耳機</string>
 <string name="version">版本 1.0.0</string><string name="storage_info">佔用空間</string><string name="stream_url">串流位置</string>
 <string name="transcribe">轉文字</string><string name="transcribing">處理中...</string>
+<string name="call_a11y_label">通話錄音（無障礙備援）</string>
+<string name="call_a11y_description">只用來讓系統在通話中保留本 App 的麥克風錄音。本服務不讀取畫面內容，也不攔截任何操作。</string>
 </resources>

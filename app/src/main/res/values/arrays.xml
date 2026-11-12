@@ -18,4 +18,21 @@
     <string-array name="storage_location_values">
         <item>music</item><item>custom</item><item>app_private</item>
     </string-array>
+    <string-array name="call_mode_entries">
+        <item>自動（依系統版本選最方便的做法）</item>
+        <item>關閉（通話只切出環境錄音）</item>
+    </string-array>
+    <string-array name="call_mode_values"><item>auto</item><item>off</item></string-array>
+    <string-array name="call_bitrate_entries"><item>32 kbps</item><item>48 kbps（建議）</item><item>64 kbps</item><item>96 kbps</item></string-array>
+    <string-array name="call_bitrate_values"><item>32000</item><item>48000</item><item>64000</item><item>96000</item></string-array>
+    <string-array name="call_plan_entries">
+        <item>自動探測（建議）</item>
+        <item>通話音源（單一來源含雙方）</item>
+        <item>對方下行＋麥克風</item>
+        <item>對方下行＋本機上行</item>
+        <item>只錄麥克風</item>
+    </string-array>
+    <string-array name="call_plan_values">
+        <item>auto</item><item>h:call</item><item>h:down+mic</item><item>h:down+up</item><item>h:mic</item>
+    </string-array>
 </resources>

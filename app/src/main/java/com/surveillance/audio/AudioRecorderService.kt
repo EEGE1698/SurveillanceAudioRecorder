@@ -13,6 +13,8 @@ import android.content.pm.ServiceInfo
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
+import com.surveillance.audio.callrec.CallController
+import com.surveillance.audio.callrec.CallRec
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
@@ -28,6 +30,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class AudioRecorderService : Service() {
     private lateinit var chunkedRecorder: ChunkedAudioRecorder
+    /** 通話錄音總指揮（第十八輪）。建立失敗時為 null，通話處理退回第十七輪的直接切標。 */
+    @Volatile private var callController: CallController? = null
     private lateinit var audioRouteManager: AudioRouteManager
     private var streamingServer: AudioStreamingServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -40,6 +44,10 @@ class AudioRecorderService : Service() {
     private var telephonyCallback: Any? = null
     /** 上一個通話狀態，用於偵測真正的狀態轉換（避免重複觸發）。 */
     @Volatile private var lastCallState = TelephonyManager.CALL_STATE_IDLE
+    /** 目前是否視為通話中。通話中又有插播來電（RINGING）仍屬原通話，不能把它當成結束。不受錄音啟停影響。 */
+    @Volatile private var inCall = false
+    /** 環境錄音器已啟動（命令通道已建立）。在這之前收到的通話開始，改由啟動後的「接續通話」處理。 */
+    @Volatile private var recorderReady = false
 
     /**
      * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
@@ -250,7 +258,17 @@ class AudioRecorderService : Service() {
 
         persistRecordingState(true)
         markState(recording = true)
-        CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
+        createCallController(dir)
+        CoroutineScope(Dispatchers.IO).launch {
+            chunkedRecorder.start(dir, streamingServer, audioRouteManager)
+            // 服務是在通話進行中才啟動（例如被系統殺掉後 START_STICKY 重啟）：把進行中的通話接起來。
+            // 必須等錄音器啟動之後（命令通道才存在），否則切標命令會被丟掉。
+            recorderReady = true
+            if (inCall && isRecording.get()) {
+                Log.w(TAG, "錄音啟動時通話已在進行中")
+                beginCall(callController, incoming = false)
+            }
+        }
         startHeartbeat()
         broadcastStatus("recording")
         Log.i(TAG, "Service 啟動")
@@ -318,20 +336,73 @@ class AudioRecorderService : Service() {
         if (state == lastCallState) return
         val prev = lastCallState
         lastCallState = state
+        // 通話狀態一律更新（即使目前沒在錄音）：之後才開始錄音時要靠它接續進行中的通話。
+        // 通話中又有插播來電（OFFHOOK → RINGING）時原通話仍在進行，不能當成結束，
+        // 否則一通電話會被切成兩段，插播響鈴期間也不會被當成通話。
+        val wasInCall = inCall
+        val nowInCall = when (state) {
+            TelephonyManager.CALL_STATE_OFFHOOK -> true
+            TelephonyManager.CALL_STATE_RINGING -> wasInCall
+            else -> false
+        }
+        inCall = nowInCall
         if (!isRecording.get()) return
-        val wasInCall = prev == TelephonyManager.CALL_STATE_OFFHOOK
-        val nowInCall = state == TelephonyManager.CALL_STATE_OFFHOOK
+        val ctl = callController
+        // 響鈴：讓通話錄音總指揮預先把輔助程式準備好（接聽時才不會漏掉開頭）；漏接／拒接則只是結束預熱。
+        // 插播來電（已在通話中）不預熱：通話路徑已經就緒。
+        if (ctl != null && !wasInCall) {
+            try {
+                if (state == TelephonyManager.CALL_STATE_RINGING) ctl.onRinging()
+                else if (prev == TelephonyManager.CALL_STATE_RINGING && state == TelephonyManager.CALL_STATE_IDLE) ctl.onRingEnd()
+            } catch (e: Throwable) { Log.w(TAG, "響鈴預熱失敗", e) }
+        }
         if (nowInCall && !wasInCall) {
-            Log.w(TAG, "偵測到通話：環境錄音切為獨立分段（不中斷）")
-            chunkedRecorder.onCallBegin()
+            if (!recorderReady) {
+                // 錄音器還沒啟動完成（例如服務被系統重啟時通話正在進行）：切標命令此刻會被丟掉，
+                // 改由 startRecording 在錄音器啟動後依 inCall 接續。
+                Log.w(TAG, "偵測到通話但錄音器尚未就緒，稍後接續")
+                return
+            }
+            Log.w(TAG, "偵測到通話：交給通話錄音處理（環境錄音不中斷）")
+            beginCall(ctl, incoming = prev == TelephonyManager.CALL_STATE_RINGING)
             broadcastStatus("call_active")
             updateNotification(paused = false)
         } else if (!nowInCall && wasInCall) {
-            Log.i(TAG, "通話結束：環境錄音恢復一般分段")
-            chunkedRecorder.onCallEnd()
+            Log.i(TAG, "通話結束")
+            endCall(ctl)
             broadcastStatus(if (chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED) "paused" else "recording")
             updateNotification(paused = chunkedRecorder.currentState == ChunkedAudioRecorder.State.PAUSED)
         }
+    }
+
+    /** 建立通話錄音總指揮。失敗不影響錄音：通話處理改走第十七輪的直接切標。 */
+    private fun createCallController(dir: java.io.File) {
+        callController?.let { try { it.release() } catch (_: Throwable) {} }
+        callController = try {
+            CallController(this, chunkedRecorder, dir).also { c ->
+                c.onChanged = {
+                    updateNotification(paused = false)
+                    broadcastStatus("call_info", CallRec.callInfo)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "通話錄音總指揮建立失敗，通話處理退回基本模式", t)
+            null
+        }
+    }
+
+    private fun beginCall(ctl: CallController?, incoming: Boolean) {
+        if (ctl != null) {
+            try { ctl.onCallBegin(incoming); return } catch (t: Throwable) { Log.e(TAG, "通話錄音啟動失敗，改用基本模式", t) }
+        }
+        chunkedRecorder.onCallBegin()
+    }
+
+    private fun endCall(ctl: CallController?) {
+        if (ctl != null) {
+            try { ctl.onCallEnd(); return } catch (t: Throwable) { Log.e(TAG, "通話錄音結束失敗，改用基本模式", t) }
+        }
+        chunkedRecorder.onCallEnd()
     }
 
     private fun unregisterCallStateListener() {
@@ -468,9 +539,15 @@ class AudioRecorderService : Service() {
         markState(recording = false)
         RecordingStats.active = false; RecordingStats.paused = false
         RecordingStats.inCall = false; RecordingStats.level = 0f
-        lastCallState = TelephonyManager.CALL_STATE_IDLE
+        // lastCallState／inCall 反映的是手機真實狀態，與錄音啟停無關，故不重設：
+        // 通話中停止再重新開始錄音時，才能接續進行中的通話。
+        recorderReady = false
         heartbeatJob?.cancel()
         audioRouteManager.stopMonitoring()
+        // 先收通話檔（控制器在自己的執行緒上收尾），再停環境錄音
+        try { callController?.release() } catch (e: Throwable) { Log.w(TAG, "釋放通話錄音失敗", e) }
+        callController = null
+        CallRec.callInfo = ""
         chunkedRecorder.stop()
         streamingServer?.shutdown(); streamingServer = null
         SettingsManager(this).streamingToken = null
@@ -509,7 +586,8 @@ class AudioRecorderService : Service() {
                 .setUsesChronometer(false)
         } else {
             val inCall = RecordingStats.inCall
-            b.setContentTitle(if (inCall) "通話中 · 環境錄音" else "錄音進行中")
+            val callInfo = CallRec.callInfo
+            b.setContentTitle(if (inCall) (if (callInfo.isNotEmpty()) callInfo else "通話中 · 環境錄音") else "錄音進行中")
                 .setContentText("第 $seg 段" + if (streaming) " · 區網串流開啟" else "")
                 // 通知列自帶的計時器：由系統即時走秒，不需每秒喚醒更新
                 .setWhen(System.currentTimeMillis() - RecordingStats.recordedMillis)
@@ -538,6 +616,8 @@ class AudioRecorderService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         markState(recording = false)
+        try { callController?.release() } catch (_: Throwable) {}
+        callController = null
         unregisterCallStateListener()
         if (receiversRegistered) {
             // 一個實例對應一次反註冊，數量嚴格相符

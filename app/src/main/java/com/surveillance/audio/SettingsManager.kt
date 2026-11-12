@@ -86,6 +86,33 @@ class SettingsManager(context: Context) {
         get() = p.getStringSet("active_recording_paths", emptySet()) ?: emptySet()
         set(v) = p.edit().putStringSet("active_recording_paths", HashSet(v)).apply()
 
+    // ── 通話錄音（第十八輪） ──
+
+    /** auto＝依系統版本自動選最方便的做法；off＝完全不處理通話（維持第十七輪行為）。 */
+    var callMode: String
+        get() = p.getString("call_mode", "auto") ?: "auto"
+        set(v) = p.edit().putString("call_mode", v).apply()
+
+    /** Android 11 以上是否使用 Shizuku 輔助程式錄雙方通話。 */
+    var callHelperEnabled: Boolean
+        get() = p.getBoolean("call_helper", true)
+        set(v) = p.edit().putBoolean("call_helper", v).apply()
+
+    /** 網路電話（LINE、WhatsApp…）偵測與錄音，實驗性，預設關閉。Android 13 以上才有可能。 */
+    var callVoipEnabled: Boolean
+        get() = p.getBoolean("call_voip", false)
+        set(v) = p.edit().putBoolean("call_voip", v).apply()
+
+    /** 通話檔 AAC 位元率（單聲道 48kHz）。 */
+    var callBitrate: Int
+        get() = p.getString("call_bitrate", "48000")?.toIntOrNull() ?: 48000
+        set(v) = p.edit().putString("call_bitrate", v.toString()).apply()
+
+    /** auto＝自動探測；或固定某個 helper 方案識別碼（h:call、h:down+mic、h:down+up、h:mic）。 */
+    var callPlanOverride: String
+        get() = p.getString("call_plan", "auto") ?: "auto"
+        set(v) = p.edit().putString("call_plan", v).apply()
+
     /** 自動刪除超過 N 天的錄音。0 = 不刪除。 */
     var autoDeleteDays: Int
         get() = p.getString("auto_delete_days", "30")?.toIntOrNull() ?: 30

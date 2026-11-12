@@ -51,4 +51,8 @@ dependencies {
     implementation 'org.nanohttpd:nanohttpd:2.3.1'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.6.4'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.3.1'
+    // 通話錄音（Android 11 以上）：Shizuku 讓本 App 取得 shell 身分的輔助程式。
+    // 函式庫 minSdk 24，Manifest 以 tools:overrideLibrary 放行；只在 API 30+ 才會被載入。
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
 }

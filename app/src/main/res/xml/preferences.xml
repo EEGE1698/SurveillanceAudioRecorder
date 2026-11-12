@@ -78,6 +78,77 @@
             android:defaultValue="false"/>
     </PreferenceCategory>
 
+    <PreferenceCategory android:title="通話錄音">
+        <Preference
+            android:key="call_status"
+            android:selectable="false"
+            android:title="目前狀況"
+            android:summary="檢查中…"/>
+        <ListPreference
+            android:key="call_mode"
+            android:title="通話錄音模式"
+            android:entries="@array/call_mode_entries"
+            android:entryValues="@array/call_mode_values"
+            android:defaultValue="auto"
+            app:useSimpleSummaryProvider="true"/>
+        <SwitchPreferenceCompat
+            android:key="call_helper"
+            android:title="用 Shizuku 錄通話雙方（Android 11 以上）"
+            android:summary="不需 root、不需重置手機。未 root 的手機每次重新開機後，都要重新啟動一次 Shizuku。"
+            android:defaultValue="true"/>
+        <Preference
+            android:key="call_shizuku_perm"
+            android:title="授權本 App 使用 Shizuku"
+            android:summary="Shizuku 啟動後，點這裡讓本 App 取得使用權限"/>
+        <Preference
+            android:key="call_shizuku_open"
+            android:title="開啟／取得 Shizuku"
+            android:summary="開啟 Shizuku；若尚未安裝則前往下載頁"/>
+        <Preference
+            android:key="call_a11y"
+            android:title="無障礙服務（錄本機端的備援）"
+            android:summary="Android 10 以上用來在通話中保住麥克風；本服務不讀取畫面內容"/>
+        <SwitchPreferenceCompat
+            android:key="call_voip"
+            android:title="網路電話偵測（實驗性）"
+            android:summary="嘗試錄 LINE、WhatsApp 等網路電話（Android 13 以上，需 Shizuku）。許多 App 禁止被擷取，可能錄不到。"
+            android:defaultValue="false"/>
+        <ListPreference
+            android:key="call_bitrate"
+            android:title="通話檔音質"
+            android:entries="@array/call_bitrate_entries"
+            android:entryValues="@array/call_bitrate_values"
+            android:defaultValue="48000"
+            app:useSimpleSummaryProvider="true"/>
+        <ListPreference
+            android:key="call_plan"
+            android:title="錄音方式（進階）"
+            android:entries="@array/call_plan_entries"
+            android:entryValues="@array/call_plan_values"
+            android:defaultValue="auto"
+            app:useSimpleSummaryProvider="true"/>
+        <Preference
+            android:key="call_selftest"
+            android:title="測試輔助程式"
+            android:summary="不必等來電，一次檢查 Shizuku、握手、安裝、擷取麥克風"/>
+        <Preference
+            android:key="call_diag_copy"
+            android:title="複製診斷報告"
+            android:summary="通話沒錄到時，把報告貼給開發者"/>
+        <Preference
+            android:key="call_diag_share"
+            android:title="分享診斷報告"/>
+        <Preference
+            android:key="call_reset"
+            android:title="重置保護與學習紀錄"
+            android:summary="清除「暫停通話錄音強化」的狀態，並讓 App 重新探測最佳錄音方式"/>
+        <Preference
+            android:key="call_legal"
+            android:selectable="false"
+            android:title="使用提醒"
+            android:summary="錄下他人的通話前，請確認所在地法律與對方同意的要求；許多地區需要通知或取得對方同意。"/>
+    </PreferenceCategory>
+
     <PreferenceCategory android:title="雲端與自動化">
         <SwitchPreferenceCompat
             android:key="cloud_backup"

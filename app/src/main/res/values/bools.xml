@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shizuku 的 ContentProvider 只在 Android 11（API 30）以上啟用；見 values-v30/bools.xml -->
+    <bool name="shizuku_provider_enabled">false</bool>
+</resources>

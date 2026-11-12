@@ -1,0 +1,19 @@
+第三方元件聲明（通話錄音功能）
+================================
+
+1. scrcpy-server v5.0.1（assets/scrcpy-server.jar，未經修改）
+   來源：https://github.com/Genymobile/scrcpy （發行檔 scrcpy-server-v5.0.1）
+   授權：Apache License 2.0（全文見 LICENSE-scrcpy-Apache-2.0.txt）
+   著作權：Genymobile（2018）、Romain Vimont（2018 起；確切聲明見附上的授權全文末段）
+   SHA-256：764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
+   用途：Android 11 以上，透過 Shizuku 以 shell 身分執行，擷取通話與麥克風的音訊。
+   本 App 在執行前會檢查檔案雜湊，不符即拒絕執行。
+
+2. Shizuku API 13.1.5（dev.rikka.shizuku:api、provider）
+   來源：https://github.com/RikkaApps/Shizuku-API
+   授權：MIT License（全文見 LICENSE-Shizuku-API-MIT.txt）
+   Copyright (c) 2021 RikkaW
+   用途：向 Shizuku 取得使用者授權的 shell 身分服務。
+
+本 App 的程式碼未複製 ShizuCallRecorder（GPL-3.0）或其他 copyleft 專案的原始碼；
+該專案僅作為「通話錄音在各 Android 版本的做法」的參考。

@@ -234,7 +234,7 @@ class MainActivity : AppCompatActivity() {
         val seg = RecordingStats.segment.coerceAtLeast(1)
         val head = when {
             RecordingStats.silenced -> "⚠ 通話中(疑似靜音)"
-            RecordingStats.inCall -> "通話中 · 環境錄音"
+            RecordingStats.inCall -> com.surveillance.audio.callrec.CallRec.callInfo.ifEmpty { "通話中 · 環境錄音" }
             isPaused -> "已暫停"
             else -> "錄音中"
         }

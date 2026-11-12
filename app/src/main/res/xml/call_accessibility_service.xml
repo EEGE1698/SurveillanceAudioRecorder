@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 刻意最小化：不訂閱任何事件、不讀取視窗內容。
+     目的只有一個——讓系統把本 App 登記為「已啟用的無障礙服務」，
+     通話中才不會把本 App 的 VOICE_RECOGNITION 錄音靜音（Android 10 以上）。 -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/call_a11y_description"
+    android:notificationTimeout="100"/>

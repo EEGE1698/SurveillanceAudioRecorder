@@ -2,6 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Shizuku 函式庫的 minSdk 是 24，本 App 是 19。函式庫只在 Android 11 以上才會被載入使用
+         （見 ShizukuBridge 與 bools.xml），舊機完全不碰它，所以放行合併。 -->
+    <uses-sdk tools:overrideLibrary="rikka.shizuku.api, rikka.shizuku.provider, rikka.shizuku.aidl, rikka.shizuku.shared"/>
+
+    <!-- Android 11 以上的套件可見性：偵測／開啟 Shizuku 管理員需要 -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api"/>
+    </queries>
+
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
@@ -58,6 +67,21 @@
             android:exported="false"
             android:foregroundServiceType="microphone"/>
 
+        <!-- 通話錄音的無障礙備援（Android 10 以上用來在通話中保住麥克風）。
+             不讀取畫面內容、不處理任何事件；使用者需在系統無障礙設定中手動啟用。 -->
+        <service
+            android:name=".callrec.CallAccessibilityService"
+            android:exported="true"
+            android:label="@string/call_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/call_accessibility_service"/>
+        </service>
+
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
@@ -77,6 +101,16 @@
                 <action android:name="android.intent.action.BATTERY_LOW"/>
             </intent-filter>
         </receiver>
+
+        <!-- Shizuku 把自己的 Binder 交給本 App 的管道。只在 Android 11 以上啟用（values-v30/bools.xml），
+             舊機這個元件是停用的，不會被系統建立。 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="@bool/shizuku_provider_enabled"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"/>
 
         <provider
             android:name="androidx.core.content.FileProvider"
