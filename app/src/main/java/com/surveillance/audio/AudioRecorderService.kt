@@ -38,6 +38,36 @@ class AudioRecorderService : Service() {
     private var receiversRegistered = false
     private var telephonyManager: TelephonyManager? = null
     private var telephonyCallback: Any? = null
+    private var micArbiter: MicArbiter? = null
+    @Volatile private var micDataSilent = false     // 收到的資料連續全 0
+    @Volatile private var micSysSilenced = false    // 系統回報本 App 的收音被靜音
+    @Volatile private var micOthers = 0             // 其他同時收音的 App 數量
+
+    /** 錄音期間每 15 分鐘檢查一次：錄音是否被系統悄悄殺掉（見 RecordingWatchdogWorker）。 */
+    private fun scheduleWatchdog() {
+        try {
+            val req = androidx.work.PeriodicWorkRequestBuilder<RecordingWatchdogWorker>(
+                15, java.util.concurrent.TimeUnit.MINUTES
+            ).build()
+            androidx.work.WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+                RecordingWatchdogWorker.UNIQUE_NAME, androidx.work.ExistingPeriodicWorkPolicy.REPLACE, req
+            )
+        } catch (e: Exception) { Log.w(TAG, "登記錄音看門狗失敗", e) }
+    }
+
+    private fun cancelWatchdog() {
+        try { androidx.work.WorkManager.getInstance(applicationContext).cancelUniqueWork(RecordingWatchdogWorker.UNIQUE_NAME) }
+        catch (e: Exception) { Log.w(TAG, "取消錄音看門狗失敗", e) }
+    }
+
+    /** 合併「資料偵測」與「系統回報」，對畫面廣播：silent,收音來源類型,其他App數 */
+    private fun publishMicState() {
+        val silent = micDataSilent || micSysSilenced
+        micSilentStatic = silent
+        micOthersStatic = micOthers
+        micCaptureTypeStatic = chunkedRecorder.currentCaptureType()
+        broadcastStatus("mic_state", "$silent,$micCaptureTypeStatic,$micOthers")
+    }
 
     /**
      * 系統廣播接收器（需 RECEIVER_EXPORTED，因來源為 system UID）。
@@ -48,16 +78,27 @@ class AudioRecorderService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED -> {
-                    if (intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
-                        == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
+                    val st = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
+                    if (st == AudioManager.SCO_AUDIO_STATE_DISCONNECTED) {
                         Log.w(TAG, "藍牙 SCO 斷線（舊版廣播）")
                         audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
+                    } else if (st == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                        // 偏好是藍牙而先前降級過：連回來了，確認已恢復
+                        audioRouteManager.restorePreferred(chunkedRecorder.getAudioRecord())
                     }
                 }
                 Intent.ACTION_HEADSET_PLUG -> {
-                    if (intent.getIntExtra("state", -1) == 0) {
-                        Log.w(TAG, "有線耳機拔除")
-                        audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
+                    when (intent.getIntExtra("state", -1)) {
+                        0 -> {
+                            Log.w(TAG, "有線耳機拔除")
+                            audioRouteManager.autoFallback(chunkedRecorder.getAudioRecord())
+                        }
+                        1 -> {
+                            // 偏好是有線耳機而先前降級過：插回來就自動恢復
+                            // （只有帶麥克風的耳機才算；無麥克風的耳機 findWiredInput 會是 null）
+                            Log.i(TAG, "有線耳機插入，嘗試恢復偏好音源")
+                            audioRouteManager.restorePreferred(chunkedRecorder.getAudioRecord())
+                        }
                     }
                 }
             }
@@ -90,7 +131,17 @@ class AudioRecorderService : Service() {
         super.onCreate()
         chunkedRecorder = ChunkedAudioRecorder(this)
         audioRouteManager = AudioRouteManager(this)
-        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
+        // 音源狀態：「使用者選的」與「實際在用的」。耳機斷線時實際暫時是內建麥克風，
+        // 但使用者的選擇保留，裝置回來自動恢復。畫面依這兩個值顯示提示。
+        audioRouteManager.onSourceChanged = { preferred, actual ->
+            Log.i(TAG, "音源狀態：偏好=$preferred 實際=$actual")
+            broadcastStatus("source_changed", "${preferred.name},${actual.name}")
+        }
+        // setReferenceCounted(false)：心跳會週期性重新 acquire() 以續期，
+        // 非計數模式下重複 acquire 只是重設逾時，不會累積計數而導致 release() 放不掉。
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SurveillanceAudio::RecordingWakeLock")
+            .apply { setReferenceCounted(false) }
         // 系統廣播（耳機拔插／SCO）來自 system UID，若以 RECEIVER_NOT_EXPORTED
         // 註冊會被直接擋掉。這裡用「兩個獨立的 receiver 實例」分別註冊，
         // 使註冊與反註冊嚴格一對一，不依賴框架對同一實例重複註冊的內部行為。
@@ -107,7 +158,9 @@ class AudioRecorderService : Service() {
             registerReceiver(appReceiver, appFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(systemReceiver, systemFilter)
-            registerReceiver(appReceiver, appFilter)
+            // API 33 以下動態註冊的 receiver 預設是 exported，其他 App 送得進
+            // FATAL_ERROR 就能停掉錄音。要求簽章權限即可擋掉外部發送方。
+            registerReceiver(appReceiver, appFilter, PERM_INTERNAL, null)
         }
         receiversRegistered = true
         registerCallStateListener()
@@ -145,6 +198,7 @@ class AudioRecorderService : Service() {
                 val ordinal = intent.getIntExtra(EXTRA_AUDIO_SOURCE, -1)
                 val sources = AudioRouteManager.AudioSource.values()
                 if (ordinal in sources.indices) {
+                    SettingsManager(this).audioSourcePref = sources[ordinal].name
                     chunkedRecorder.switchAudioRoute(sources[ordinal])
                 } else {
                     Log.w(TAG, "忽略非法的音源索引: $ordinal")
@@ -204,11 +258,24 @@ class AudioRecorderService : Service() {
         }
 
         // 路由：先讓 AudioManager 完成 SCO／通訊裝置綁定，
-        // 此時 AudioRecord 尚未建立，故傳 null（switchRoute 已支援）
+        // 此時 AudioRecord 尚未建立，故傳 null（switchRoute 已支援）。
+        // 音源以「使用者偏好」為準並持久化：Intent 帶來的值會更新偏好；
+        // 服務被系統殺掉後自動恢復（intent 為 null）、開機自動啟動時，
+        // 也能用回使用者原本選的來源，而不是退回預設。
         val sourceOrdinal = intent?.getIntExtra(EXTRA_AUDIO_SOURCE, -1) ?: -1
         val sources = AudioRouteManager.AudioSource.values()
-        if (sourceOrdinal in sources.indices) {
-            audioRouteManager.switchRoute(null, sources[sourceOrdinal])
+        val preferred = if (sourceOrdinal in sources.indices) {
+            sources[sourceOrdinal].also { settings.audioSourcePref = it.name }
+        } else {
+            runCatching { AudioRouteManager.AudioSource.valueOf(settings.audioSourcePref) }
+                .getOrDefault(AudioRouteManager.AudioSource.BUILTIN_MIC)
+        }
+        audioRouteManager.selectSource(null, preferred)
+
+        // 麥克風狀態（被系統靜音／恢復）：資料層偵測，供畫面顯示「目前聽不到聲音」
+        chunkedRecorder.onMicState = { silent, _ ->
+            micDataSilent = silent
+            publishMicState()
         }
 
         // 路由斷線監聽：Android 12+ 的 setCommunicationDevice 不會發舊版 SCO 廣播，
@@ -219,7 +286,19 @@ class AudioRecorderService : Service() {
         persistRecordingState(true)
         markState(recording = true)
         CoroutineScope(Dispatchers.IO).launch { chunkedRecorder.start(dir, streamingServer, audioRouteManager) }
+        // 麥克風仲裁監看：其他 App 同時收音時，系統可能把我們的錄音靜音（資料全 0）。
+        // 這裡只負責偵測與回報，讓使用者知道哪一段沒有聲音。
+        micArbiter = MicArbiter(
+            this,
+            ownSessionId = { chunkedRecorder.getAudioRecord()?.audioSessionId ?: 0 },
+            onState = { silenced, others ->
+                micSysSilenced = silenced
+                micOthers = others
+                publishMicState()
+            }
+        ).also { it.start() }
         startHeartbeat()
+        scheduleWatchdog()
         broadcastStatus("recording")
         Log.i(TAG, "Service 啟動")
     }
@@ -332,8 +411,28 @@ class AudioRecorderService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "startForeground 失敗（可能缺少麥克風前台服務權限）", e)
             broadcastStatus("fatal", "無法啟動前台服務：${e.message}")
+            // Android 14 對麥克風型 FGS 的 while-in-use 限制是在這裡才拋例外，
+            // 不會傳回 BootReceiver 的 try/catch。若只發廣播，開機自動啟動失敗時
+            // App 沒開著就沒有任何人收得到，等同靜默失敗——故一律補一則通知。
+            notifyStartFailed()
             false
         }
+    }
+
+    /** 前台服務啟動被系統拒絕（常見於開機／背景啟動麥克風 FGS）時提醒使用者。 */
+    private fun notifyStartFailed() {
+        try {
+            val pi = PendingIntent.getActivity(
+                this, 3, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags()
+            )
+            val n = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
+                .setContentTitle("錄音未能啟動")
+                .setContentText("系統限制背景啟動麥克風，請點此手動開始錄音")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pi).setAutoCancel(true).build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager)
+                .notify(START_FAILED_NOTIFICATION_ID, n)
+        } catch (e: Exception) { Log.e(TAG, "啟動失敗通知發送失敗", e) }
     }
 
     private fun pauseRecording() {
@@ -366,15 +465,13 @@ class AudioRecorderService : Service() {
                 val c = heartbeatCounter.incrementAndGet()
                 val elapsed = System.currentTimeMillis() - lastHeartbeatTime
                 lastHeartbeatTime = System.currentTimeMillis()
-                // WakeLock 以逾時方式取得（10 小時），到期會自動釋放。
-                // 超過 10 小時的連續監控若不續期，CPU 會進入休眠使錄音停擺。
+                // 主動續期，不可等到 isHeld 變 false 才補救：
+                // WakeLock 一過期 CPU 就可能休眠，而負責補救的 delay() 本身在休眠時
+                // 不會準時醒來，空窗會遠大於心跳間隔，錄音執行緒被凍住即造成丟幀。
+                // 非計數模式下重複 acquire() 等同重設逾時。
                 wakeLock?.let {
-                    if (!it.isHeld) {
-                        try {
-                            it.acquire(WAKELOCK_TIMEOUT_MS)
-                            Log.i(TAG, "WakeLock 已逾時，重新取得")
-                        } catch (e: Exception) { Log.e(TAG, "WakeLock 續期失敗", e) }
-                    }
+                    try { it.acquire(WAKELOCK_TIMEOUT_MS) }
+                    catch (e: Exception) { Log.e(TAG, "WakeLock 續期失敗", e) }
                 }
                 Log.i(TAG, "HEARTBEAT #$c elapsed=${elapsed}ms wakelock=${wakeLock?.isHeld}")
                 // 第二道保險：週期性重播狀態，即使 Activity 錯過了變更廣播，
@@ -395,6 +492,8 @@ class AudioRecorderService : Service() {
         persistRecordingState(false)
         markState(recording = false)
         heartbeatJob?.cancel()
+        cancelWatchdog()
+        micArbiter?.stop(); micArbiter = null
         audioRouteManager.stopMonitoring()
         chunkedRecorder.stop()
         streamingServer?.shutdown(); streamingServer = null
@@ -417,7 +516,8 @@ class AudioRecorderService : Service() {
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), Compat.pendingIntentFlags())
         val stopPi = PendingIntent.getService(this, 1, Intent(this, AudioRecorderService::class.java).apply { action = ACTION_STOP }, Compat.pendingIntentFlags())
         return NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            // setForegroundServiceBehavior 需要 androidx.core 1.7.0+，本專案鎖 1.6.0，
+            // 保留會直接編譯失敗。它只是「通知立即顯示」的提示，移除不影響錄音功能。
             .setContentTitle("監聽錄音進行中").setContentText("背景錄音與即時串流運作中")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
@@ -493,7 +593,18 @@ class AudioRecorderService : Service() {
         internal fun markState(recording: Boolean, paused: Boolean = false) {
             isActivelyRecording = recording
             isPausedState = paused
+            if (!recording) { micSilentStatic = false; micOthersStatic = 0 }
         }
+
+        /** 麥克風目前是否被系統靜音／收到全 0（供 Activity 重建時校正畫面）。 */
+        @Volatile @JvmStatic var micSilentStatic: Boolean = false
+            internal set
+        /** 其他同時在收音的 App 數量。 */
+        @Volatile @JvmStatic var micOthersStatic: Int = 0
+            internal set
+        /** 目前使用的收音來源類型（CAMCORDER／MIC…）。 */
+        @Volatile @JvmStatic var micCaptureTypeStatic: String = ""
+            internal set
         /**
          * WakeLock 逾時。心跳每分鐘續約，故不需設得很長；
          * 設短一點可縮小「服務異常死亡但程序仍在」時的耗電窗口。
@@ -502,6 +613,9 @@ class AudioRecorderService : Service() {
         private const val STATE_PREFS = "recorder_state"
         private const val KEY_WAS_RECORDING = "was_recording"
         private const val RECOVERY_NOTIFICATION_ID = 3002
+        private const val START_FAILED_NOTIFICATION_ID = 3003
+        /** 內部控制廣播的簽章保護權限，防止其他 App 偽造控制廣播 */
+        const val PERM_INTERNAL = "com.surveillance.audio.permission.INTERNAL_BROADCAST"
         private const val TAG = "AudioRecorderService"
     }
 }

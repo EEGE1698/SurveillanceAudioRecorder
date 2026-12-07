@@ -1,5 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 收音模式：AUTO 會優先使用實測最不容易被其他 App 搶走的類型，被系統靜音時自動換下一個 -->
+    <string-array name="capture_source_entries">
+        <item>自動（建議）：不被其他 App 搶走</item>
+        <item>錄影麥克風（CAMCORDER）</item>
+        <item>通話麥克風（會做降噪）</item>
+        <item>一般麥克風（MIC）</item>
+        <item>原始未處理（UNPROCESSED）</item>
+    </string-array>
+    <string-array name="capture_source_values">
+        <item>AUTO</item><item>CAMCORDER</item><item>VOICE_COMMUNICATION</item><item>MIC</item><item>UNPROCESSED</item>
+    </string-array>
     <string-array name="sample_rate_entries"><item>8 kHz</item><item>16 kHz</item><item>22.05 kHz</item><item>44.1 kHz</item><item>48 kHz</item></string-array>
     <string-array name="sample_rate_values"><item>8000</item><item>16000</item><item>22050</item><item>44100</item><item>48000</item></string-array>
     <string-array name="bitrate_entries"><item>16 kbps（最小）</item><item>32 kbps</item><item>64 kbps</item><item>128 kbps</item><item>192 kbps</item><item>256 kbps（最佳）</item></string-array>

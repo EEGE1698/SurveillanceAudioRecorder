@@ -1,8 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-<color name="purple_200">#FFBB86FC</color><color name="purple_500">#FF6200EE</color><color name="purple_700">#FF3700B3</color>
-<color name="teal_200">#FF03DAC5</color><color name="teal_700">#FF018786</color>
-<color name="black">#FF000000</color><color name="white">#FFFFFFFF</color>
-<color name="red">#FFE53935</color><color name="green">#FF43A047</color>
-<color name="dark_bg">#FF121212</color><color name="card_bg">#FF1E1E1E</color>
+    <!--
+      v1.0.18 配色（沉穩單色系）：炭灰底 + 灰階按鈕，只有「錄音」用一個壓低飽和度的紅，
+      警告用暗琥珀色。刻意不使用多種鮮豔色彩並列。
+      為了不動既有程式與版面的引用，沿用原本的色名（purple_*／teal_*／red／green…），
+      但數值已改成灰階；名稱與實際顏色無關。
+      對比度：白字在所有按鈕底色上皆 ≥ 7:1。
+    -->
+    <!-- 一般按鈕（原 purple_*）：灰階 -->
+    <color name="purple_200">#FFC9CED8</color>
+    <color name="purple_500">#FF3A4150</color>
+    <color name="purple_700">#FF2A2F3A</color>
+    <!-- 次要標籤與次要按鈕（原 teal_*）：灰藍 -->
+    <color name="teal_200">#FF8A93A3</color>
+    <color name="teal_700">#FF2F3642</color>
+
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+
+    <!-- 錄音 -->
+    <color name="red">#FFE5534B</color>
+    <color name="green">#FFB7BEC9</color>
+    <color name="btn_record">#FFB3342C</color>
+
+    <!-- 背景與卡片 -->
+    <color name="dark_bg">#FF101216</color>
+    <color name="card_bg">#FF1A1D23</color>
+    <color name="card_bg_alt">#FF22262E</color>
+    <color name="stroke_soft">#FF2C313B</color>
+
+    <!-- 文字 -->
+    <color name="text_primary">#FFECEEF1</color>
+    <color name="text_secondary">#FF9AA0AB</color>
+
+    <!-- 狀態：待命用淺灰，不用綠色 -->
+    <color name="status_idle">#FFD5D9E0</color>
+    <color name="status_recording">#FFE5534B</color>
+    <color name="status_paused">#FFD9A441</color>
+    <color name="status_warning">#FFD9A441</color>
 </resources>

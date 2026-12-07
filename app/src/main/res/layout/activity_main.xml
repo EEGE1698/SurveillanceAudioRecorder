@@ -1,34 +1,163 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/dark_bg" android:fillViewport="true">
-<androidx.constraintlayout.widget.ConstraintLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="20dp">
-<TextView android:id="@+id/tvTitle" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="監聽錄音器" android:textSize="26sp" android:textStyle="bold" android:textColor="@color/white" app:layout_constraintTop_toTopOf="parent" app:layout_constraintStart_toStartOf="parent" app:layout_constraintEnd_toEndOf="parent" android:layout_marginTop="16dp"/>
-<androidx.cardview.widget.CardView android:id="@+id/cardStatus" android:layout_width="match_parent" android:layout_height="wrap_content" app:cardBackgroundColor="@color/card_bg" app:cardCornerRadius="16dp" app:cardElevation="4dp" android:layout_marginTop="24dp" app:layout_constraintTop_toBottomOf="@id/tvTitle">
-<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
-<TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="目前狀態" android:textSize="12sp" android:textColor="@color/teal_200"/>
-<TextView android:id="@+id/tvStatus" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="待命" android:textSize="28sp" android:textStyle="bold" android:textColor="@color/green" android:layout_marginTop="4dp"/>
-<TextView android:id="@+id/tvStreamInfo" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="串流：未啟動" android:textSize="13sp" android:textColor="@color/teal_200" android:layout_marginTop="8dp" android:fontFamily="monospace"/>
-</LinearLayout></androidx.cardview.widget.CardView>
-<androidx.cardview.widget.CardView android:id="@+id/cardStorage" android:layout_width="match_parent" android:layout_height="wrap_content" app:cardBackgroundColor="@color/card_bg" app:cardCornerRadius="16dp" app:cardElevation="4dp" android:layout_marginTop="16dp" app:layout_constraintTop_toBottomOf="@id/cardStatus">
-<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:padding="16dp" android:gravity="center_vertical">
-<LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical">
-<TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="儲存空間" android:textSize="12sp" android:textColor="@color/teal_200"/>
-<TextView android:id="@+id/tvStorageInfo" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="0.00 MB (0 個檔案)" android:textSize="14sp" android:textColor="@color/white" android:layout_marginTop="4dp" android:maxLines="4" android:lineSpacingExtra="2dp"/>
-</LinearLayout>
-<Button android:id="@+id/btnSync" android:layout_width="wrap_content" android:layout_height="40dp" android:text="同步" android:textSize="12sp" style="@style/AppButton" app:backgroundTint="@color/teal_700"/>
-</LinearLayout></androidx.cardview.widget.CardView>
-<TextView android:id="@+id/tvSourceLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="音訊來源" android:textSize="12sp" android:textColor="@color/teal_200" android:layout_marginTop="20dp" app:layout_constraintTop_toBottomOf="@id/cardStorage" app:layout_constraintStart_toStartOf="parent"/>
-<com.google.android.material.button.MaterialButtonToggleGroup android:id="@+id/toggleSource" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" app:singleSelection="true" app:selectionRequired="true" app:checkedButton="@id/btnSourceBuiltin" app:layout_constraintTop_toBottomOf="@id/tvSourceLabel">
-<Button android:id="@+id/btnSourceBuiltin" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="本機" style="?attr/materialButtonOutlinedStyle" android:textColor="@color/white" app:strokeColor="@color/purple_500"/>
-<Button android:id="@+id/btnSourceBluetooth" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="藍牙" style="?attr/materialButtonOutlinedStyle" android:textColor="@color/white" app:strokeColor="@color/purple_500"/>
-<Button android:id="@+id/btnSourceWired" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="有線" style="?attr/materialButtonOutlinedStyle" android:textColor="@color/white" app:strokeColor="@color/purple_500"/>
-</com.google.android.material.button.MaterialButtonToggleGroup>
-<LinearLayout android:id="@+id/layoutControls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="24dp" app:layout_constraintTop_toBottomOf="@id/toggleSource">
-<com.google.android.material.button.MaterialButton android:id="@+id/btnStart" android:layout_width="0dp" android:layout_height="64dp" android:layout_weight="1" android:text="開始錄音" android:textSize="16sp" android:textColor="@color/white" app:backgroundTint="@color/red" app:cornerRadius="12dp" app:icon="@android:drawable/ic_media_play" app:iconGravity="textStart"/>
-<com.google.android.material.button.MaterialButton android:id="@+id/btnPause" android:layout_width="0dp" android:layout_height="64dp" android:layout_weight="1" android:text="暫停" android:textSize="16sp" android:textColor="@color/white" app:backgroundTint="@color/purple_500" app:cornerRadius="12dp" android:layout_marginStart="8dp" android:visibility="gone" app:icon="@android:drawable/ic_media_pause" app:iconGravity="textStart"/>
-<com.google.android.material.button.MaterialButton android:id="@+id/btnStop" android:layout_width="0dp" android:layout_height="64dp" android:layout_weight="1" android:text="停止" android:textSize="16sp" android:textColor="@color/white" app:backgroundTint="@color/purple_700" app:cornerRadius="12dp" android:layout_marginStart="8dp" android:visibility="gone" app:icon="@android:drawable/ic_delete" app:iconGravity="textStart"/>
-</LinearLayout>
-<com.google.android.material.button.MaterialButton android:id="@+id/btnBookmark" android:layout_width="match_parent" android:layout_height="56dp" android:text="標記重點段落 (前3分+後7分)" android:textSize="14sp" android:textColor="@color/white" app:backgroundTint="@color/teal_700" app:cornerRadius="12dp" android:layout_marginTop="12dp" android:enabled="false" app:layout_constraintTop_toBottomOf="@id/layoutControls" app:icon="@android:drawable/ic_menu_edit" app:iconGravity="textStart"/>
-<com.google.android.material.button.MaterialButton android:id="@+id/btnHistory" android:layout_width="match_parent" android:layout_height="56dp" android:text="錄音紀錄列表" android:textSize="14sp" android:textColor="@color/white" app:backgroundTint="@color/purple_500" app:cornerRadius="12dp" android:layout_marginTop="12dp" app:layout_constraintTop_toBottomOf="@id/btnBookmark" app:icon="@android:drawable/ic_menu_agenda" app:iconGravity="textStart"/>
-<com.google.android.material.button.MaterialButton android:id="@+id/btnSettings" android:layout_width="match_parent" android:layout_height="56dp" android:text="進階設定" android:textSize="14sp" android:textColor="@color/white" app:backgroundTint="@color/purple_700" app:cornerRadius="12dp" android:layout_marginTop="12dp" app:layout_constraintTop_toBottomOf="@id/btnHistory" app:icon="@android:drawable/ic_menu_preferences" app:iconGravity="textStart"/>
-<TextView android:id="@+id/tvVersion" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="v1.0.0 | Audio Surveillance" android:textSize="12sp" android:textColor="@color/teal_200" android:layout_marginTop="32dp" android:layout_marginBottom="16dp" app:layout_constraintTop_toBottomOf="@id/btnSettings" app:layout_constraintStart_toStartOf="parent" app:layout_constraintEnd_toEndOf="parent" app:layout_constraintBottom_toBottomOf="parent"/>
-</androidx.constraintlayout.widget.ConstraintLayout></ScrollView>
+<!-- v1.0.8: 這裡的按鈕必須明確寫成 MaterialButton。
+     Theme.MaterialComponents.*.Bridge 沒有設定 viewInflaterClass，
+     <Button> 只會被 inflate 成 AppCompatButton，MainActivity 轉型 MaterialButton 時
+     會 ClassCastException 而在啟動時閃退（v1.0.7）。
+     MaterialButtonToggleGroup 也會把非 MaterialButton 的子元件直接丟掉。
+     v1.0.18: 新配色（深夜藍＋薄荷青綠＋玫瑰紅）、新增 tvAudioState 顯示實際收音來源與麥克風狀態。 -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/dark_bg" android:fillViewport="true">
+
+<androidx.constraintlayout.widget.ConstraintLayout
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:paddingHorizontal="20dp" android:paddingTop="4dp" android:paddingBottom="8dp">
+
+    <TextView android:id="@+id/tvTitle"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="監聽錄音器" android:textSize="28sp" android:textStyle="bold"
+        android:textColor="@color/text_primary" android:layout_marginTop="4dp"
+        app:layout_constraintTop_toTopOf="parent" app:layout_constraintStart_toStartOf="parent"/>
+
+    <TextView android:id="@+id/tvSubtitle"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="不間斷的背景錄音" android:textSize="13sp"
+        android:textColor="@color/teal_200" android:layout_marginTop="2dp"
+        app:layout_constraintTop_toBottomOf="@id/tvTitle" app:layout_constraintStart_toStartOf="parent"/>
+
+    <androidx.cardview.widget.CardView android:id="@+id/cardStatus"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        app:cardBackgroundColor="@android:color/transparent" app:cardCornerRadius="20dp" app:cardElevation="0dp"
+        android:layout_marginTop="14dp"
+        app:layout_constraintTop_toBottomOf="@id/tvSubtitle">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:padding="16dp" android:background="@drawable/bg_card">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="目前狀態" android:textSize="12sp" android:textColor="@color/teal_200"/>
+            <TextView android:id="@+id/tvStatus"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="待命" android:textSize="32sp" android:textStyle="bold"
+                android:textColor="@color/status_idle" android:layout_marginTop="2dp"/>
+            <TextView android:id="@+id/tvAudioState"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="收音來源：本機（手機內建麥克風）" android:textSize="13sp"
+                android:textColor="@color/text_secondary" android:layout_marginTop="10dp"
+                android:lineSpacingExtra="3dp"/>
+            <TextView android:id="@+id/tvStreamInfo"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="串流：未啟動" android:textSize="12sp" android:textColor="@color/text_secondary"
+                android:layout_marginTop="8dp" android:fontFamily="monospace"/>
+        </LinearLayout>
+    </androidx.cardview.widget.CardView>
+
+    <androidx.cardview.widget.CardView android:id="@+id/cardStorage"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        app:cardBackgroundColor="@android:color/transparent" app:cardCornerRadius="20dp" app:cardElevation="0dp"
+        android:layout_marginTop="14dp"
+        app:layout_constraintTop_toBottomOf="@id/cardStatus">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:padding="16dp" android:gravity="center_vertical"
+            android:background="@drawable/bg_card">
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1" android:orientation="vertical">
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="儲存空間" android:textSize="12sp" android:textColor="@color/teal_200"/>
+                <TextView android:id="@+id/tvStorageInfo"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="0.00 MB (0 個檔案)" android:textSize="14sp"
+                    android:textColor="@color/text_primary" android:layout_marginTop="4dp"
+                    android:maxLines="4" android:lineSpacingExtra="2dp"/>
+            </LinearLayout>
+            <com.google.android.material.button.MaterialButton android:id="@+id/btnSync"
+                android:layout_width="wrap_content" android:layout_height="40dp"
+                android:text="同步" android:textSize="12sp" style="@style/AppButton"
+                app:backgroundTint="@color/teal_700"/>
+        </LinearLayout>
+    </androidx.cardview.widget.CardView>
+
+    <TextView android:id="@+id/tvSourceLabel"
+        android:layout_width="0dp" android:layout_height="wrap_content"
+        android:text="音訊來源（耳機斷線自動暫用本機，接回自動恢復）"
+        android:textSize="12sp" android:textColor="@color/teal_200" android:layout_marginTop="14dp"
+        app:layout_constraintTop_toBottomOf="@id/cardStorage" app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"/>
+
+    <com.google.android.material.button.MaterialButtonToggleGroup android:id="@+id/toggleSource"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="8dp" app:singleSelection="true" app:selectionRequired="true"
+        app:checkedButton="@id/btnSourceBuiltin"
+        app:layout_constraintTop_toBottomOf="@id/tvSourceLabel">
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnSourceBuiltin"
+            android:layout_width="0dp" android:layout_height="46dp" android:layout_weight="1"
+            android:text="本機" style="?attr/materialButtonOutlinedStyle"
+            android:textColor="@color/source_toggle_text" app:strokeColor="@color/source_toggle_stroke"
+            app:backgroundTint="@color/source_toggle_bg"/>
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnSourceBluetooth"
+            android:layout_width="0dp" android:layout_height="46dp" android:layout_weight="1"
+            android:text="藍牙" style="?attr/materialButtonOutlinedStyle"
+            android:textColor="@color/source_toggle_text" app:strokeColor="@color/source_toggle_stroke"
+            app:backgroundTint="@color/source_toggle_bg"/>
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnSourceWired"
+            android:layout_width="0dp" android:layout_height="46dp" android:layout_weight="1"
+            android:text="有線" style="?attr/materialButtonOutlinedStyle"
+            android:textColor="@color/source_toggle_text" app:strokeColor="@color/source_toggle_stroke"
+            app:backgroundTint="@color/source_toggle_bg"/>
+    </com.google.android.material.button.MaterialButtonToggleGroup>
+
+    <LinearLayout android:id="@+id/layoutControls"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:layout_marginTop="14dp"
+        app:layout_constraintTop_toBottomOf="@id/toggleSource">
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnStart"
+            android:layout_width="0dp" android:layout_height="60dp" android:layout_weight="1"
+            android:text="開始錄音" android:textSize="17sp" android:textStyle="bold"
+            android:textColor="@color/white" app:backgroundTint="@color/btn_record"
+            app:cornerRadius="18dp" app:icon="@android:drawable/ic_media_play" app:iconGravity="textStart"/>
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnPause"
+            android:layout_width="0dp" android:layout_height="60dp" android:layout_weight="1"
+            android:text="暫停" android:textSize="16sp" android:textColor="@color/white"
+            app:backgroundTint="@color/purple_500" app:cornerRadius="18dp"
+            android:layout_marginStart="10dp" android:visibility="gone"
+            app:icon="@android:drawable/ic_media_pause" app:iconGravity="textStart"/>
+        <com.google.android.material.button.MaterialButton android:id="@+id/btnStop"
+            android:layout_width="0dp" android:layout_height="60dp" android:layout_weight="1"
+            android:text="停止" android:textSize="16sp" android:textColor="@color/white"
+            app:backgroundTint="@color/btn_record" app:cornerRadius="18dp"
+            android:layout_marginStart="10dp" android:visibility="gone"
+            app:icon="@android:drawable/ic_delete" app:iconGravity="textStart"/>
+    </LinearLayout>
+
+    <com.google.android.material.button.MaterialButton android:id="@+id/btnBookmark"
+        android:layout_width="match_parent" android:layout_height="48dp"
+        android:text="標記重點段落 (前3分+後7分)" android:textSize="14sp"
+        android:textColor="@color/white" app:backgroundTint="@color/teal_700"
+        app:cornerRadius="14dp" android:layout_marginTop="14dp" android:enabled="false"
+        app:layout_constraintTop_toBottomOf="@id/layoutControls"
+        app:icon="@android:drawable/ic_menu_myplaces" app:iconGravity="textStart"/>
+
+    <com.google.android.material.button.MaterialButton android:id="@+id/btnHistory"
+        android:layout_width="match_parent" android:layout_height="48dp"
+        android:text="錄音紀錄列表" android:textSize="14sp" android:textColor="@color/white"
+        app:backgroundTint="@color/purple_500" app:cornerRadius="14dp" android:layout_marginTop="8dp"
+        app:layout_constraintTop_toBottomOf="@id/btnBookmark"
+        app:icon="@android:drawable/ic_menu_recent_history" app:iconGravity="textStart"/>
+
+    <com.google.android.material.button.MaterialButton android:id="@+id/btnSettings"
+        android:layout_width="match_parent" android:layout_height="48dp"
+        android:text="進階設定" android:textSize="14sp" android:textColor="@color/white"
+        app:backgroundTint="@color/purple_700" app:cornerRadius="14dp" android:layout_marginTop="8dp"
+        app:layout_constraintTop_toBottomOf="@id/btnHistory"
+        app:icon="@android:drawable/ic_menu_preferences" app:iconGravity="textStart"/>
+
+    <TextView android:id="@+id/tvVersion"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="Audio Surveillance" android:textSize="12sp"
+        android:textColor="@color/text_secondary" android:layout_marginTop="28dp"
+        android:layout_marginBottom="16dp"
+        app:layout_constraintTop_toBottomOf="@id/btnSettings"
+        app:layout_constraintStart_toStartOf="parent" app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintBottom_toBottomOf="parent"/>
+
+</androidx.constraintlayout.widget.ConstraintLayout>
+</ScrollView>

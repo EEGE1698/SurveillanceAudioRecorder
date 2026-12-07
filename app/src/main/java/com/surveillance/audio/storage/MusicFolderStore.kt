@@ -82,10 +82,29 @@ class MusicFolderStore(private val context: Context) : RecordingStore {
         }
     }
 
-    private fun queryLength(uri: android.net.Uri): Long = try {
-        context.contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.SIZE), null, null, null)
-            ?.use { if (it.moveToFirst()) it.getLong(0) else -1L } ?: -1L
-    } catch (e: Exception) { Log.w(TAG, "查詢長度失敗", e); -1L }
+    // v1.0.9：原本只查 MediaStore 的 SIZE 欄位（保留如下）。
+    // Android 10（API 29）上，IS_PENDING=1 的項目在清除 pending 之前 SIZE 一律是 0，
+    // 導致「長度不符（預期 N，實得 0）」，每個分段都被判定發布失敗、永遠留在暫存區。
+    // 現改為優先量檔案描述子的實際大小，SIZE 欄位僅作備援。
+    //
+    // private fun queryLength(uri: android.net.Uri): Long = try {
+    //     context.contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.SIZE), null, null, null)
+    //         ?.use { if (it.moveToFirst()) it.getLong(0) else -1L } ?: -1L
+    // } catch (e: Exception) { Log.w(TAG, "查詢長度失敗", e); -1L }
+    private fun queryLength(uri: android.net.Uri): Long {
+        val fdSize: Long = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        } catch (e: Exception) { Log.w(TAG, "以描述子量測長度失敗", e); -1L }
+
+        val columnSize: Long = try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.Audio.Media.SIZE), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getLong(0) else -1L } ?: -1L
+        } catch (e: Exception) { Log.w(TAG, "查詢長度失敗", e); -1L }
+
+        Log.i(TAG, "寫入後長度：fd=$fdSize SIZE欄位=$columnSize")
+        // 描述子量到的值最可信；量不到（-1）才退回 SIZE 欄位。
+        return if (fdSize >= 0) fdSize else columnSize
+    }
 
     private fun publishLegacy(staged: File): Boolean = try {
         val dir = legacyDir

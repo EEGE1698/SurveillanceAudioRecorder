@@ -10,14 +10,17 @@
     -->
     <style name="Theme.SurveillanceAudio" parent="Theme.MaterialComponents.NoActionBar.Bridge">
         <item name="colorPrimary">@color/purple_500</item>
-        <item name="colorPrimaryDark">@color/purple_700</item>
+        <item name="colorPrimaryDark">@color/dark_bg</item>
         <item name="colorAccent">@color/teal_200</item>
         <item name="colorOnPrimary">@color/white</item>
         <item name="android:windowBackground">@color/dark_bg</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
     </style>
 
     <style name="AppButton" parent="Widget.MaterialComponents.Button">
         <item name="android:textColor">@color/white</item>
         <item name="android:textAllCaps">false</item>
+        <item name="cornerRadius">14dp</item>
     </style>
 </resources>

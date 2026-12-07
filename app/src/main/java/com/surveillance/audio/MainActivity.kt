@@ -24,6 +24,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: androidx.appcompat.widget.AppCompatTextView
     private lateinit var tvStreamInfo: androidx.appcompat.widget.AppCompatTextView
     private lateinit var tvStorageInfo: androidx.appcompat.widget.AppCompatTextView
+    private lateinit var tvAudioState: androidx.appcompat.widget.AppCompatTextView
     private lateinit var btnStart: MaterialButton
     private lateinit var btnPause: MaterialButton
     private lateinit var btnStop: MaterialButton
@@ -35,6 +36,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsManager: SettingsManager
     private var isRecording = false
     private var isPaused = false
+
+    // 音源狀態：使用者選的（偏好）、實際在用的、麥克風是否被靜音
+    private var actualSource = AudioRouteManager.AudioSource.BUILTIN_MIC
+    private var micSilent = false
+    private var micOthers = 0
+    private var restoringToast = false
+
     /** 依系統版本組合權限：對該版本不存在的權限提出請求，部分客製 ROM 行為異常。 */
     private val PERMISSIONS: Array<String> = buildList {
         add(Manifest.permission.RECORD_AUDIO)
@@ -50,7 +58,7 @@ class MainActivity : AppCompatActivity() {
                 when (status) {
                     "recording" -> { isRecording = true; isPaused = false; updateUIState() }
                     "paused" -> { isRecording = true; isPaused = true; updateUIState() }
-                    "idle" -> { isRecording = false; isPaused = false; updateUIState() }
+                    "idle" -> { isRecording = false; isPaused = false; micSilent = false; micOthers = 0; updateUIState() }
                     "fatal" -> {
                         val msg = intent.getStringExtra("extra") ?: "致命錯誤"
                         Toast.makeText(this@MainActivity, "錄音終止: $msg", Toast.LENGTH_LONG).show()
@@ -67,6 +75,8 @@ class MainActivity : AppCompatActivity() {
                         val msg = intent.getStringExtra("extra") ?: "Bookmark 建立失敗"
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
+                    "source_changed" -> onSourceChanged(intent.getStringExtra("extra"))
+                    "mic_state" -> onMicState(intent.getStringExtra("extra"))
                 }
             }
         }
@@ -78,17 +88,33 @@ class MainActivity : AppCompatActivity() {
         settingsManager = SettingsManager(this)
         initViews()
         checkPermissions()
-        requestBatteryOptimization()
+        // 電池最佳化請求只在「第一次且尚未加入白名單」時跳出，而且任何 ROM 找不到該頁面都不可崩潰
+        requestBatteryOptimizationOnce()
         updateStorageInfo()
+    }
+
+    private fun prefSource(): AudioRouteManager.AudioSource =
+        runCatching { AudioRouteManager.AudioSource.valueOf(settingsManager.audioSourcePref) }
+            .getOrDefault(AudioRouteManager.AudioSource.BUILTIN_MIC)
+
+    private fun idOf(source: AudioRouteManager.AudioSource): Int = when (source) {
+        AudioRouteManager.AudioSource.BLUETOOTH_SCO -> R.id.btnSourceBluetooth
+        AudioRouteManager.AudioSource.WIRED_HEADSET -> R.id.btnSourceWired
+        else -> R.id.btnSourceBuiltin
     }
 
     private fun initViews() {
         tvStatus = findViewById(R.id.tvStatus); tvStreamInfo = findViewById(R.id.tvStreamInfo)
-        tvStorageInfo = findViewById(R.id.tvStorageInfo)
+        tvStorageInfo = findViewById(R.id.tvStorageInfo); tvAudioState = findViewById(R.id.tvAudioState)
         btnStart = findViewById(R.id.btnStart); btnPause = findViewById(R.id.btnPause); btnStop = findViewById(R.id.btnStop)
         btnBookmark = findViewById(R.id.btnBookmark); btnHistory = findViewById(R.id.btnHistory)
         btnSettings = findViewById(R.id.btnSettings); btnSync = findViewById(R.id.btnSync)
         toggleSource = findViewById(R.id.toggleSource)
+
+        // 版本字串一律取自 BuildConfig。寫死在 layout 的話，改了 build.gradle
+        // 也不會跟著動，畫面會長期顯示錯誤版本。
+        findViewById<android.widget.TextView>(R.id.tvVersion).text =
+            "v${BuildConfig.VERSION_NAME} | Audio Surveillance"
 
         btnStart.setOnClickListener { startRecording() }
         btnPause.setOnClickListener { togglePauseResume() }
@@ -98,6 +124,9 @@ class MainActivity : AppCompatActivity() {
         btnSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         btnSync.setOnClickListener { syncAll() }
 
+        // 清單 = 使用者的「選擇」，並持久化。耳機斷線時清單不動（只是實際暫時改用內建麥克風），
+        // 裝置回來後自動恢復成這個選擇。
+        toggleSource.check(idOf(prefSource()))
         toggleSource.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val source = when (checkedId) {
@@ -105,10 +134,20 @@ class MainActivity : AppCompatActivity() {
                 R.id.btnSourceWired -> AudioRouteManager.AudioSource.WIRED_HEADSET
                 else -> AudioRouteManager.AudioSource.BUILTIN_MIC
             }
-            if (isRecording) startService(Intent(this, AudioRecorderService::class.java).apply {
-                action = AudioRecorderService.ACTION_SWITCH_ROUTE
-                putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
-            })
+            settingsManager.audioSourcePref = source.name
+            if (isRecording) {
+                try {
+                    startService(Intent(this, AudioRecorderService::class.java).apply {
+                        action = AudioRecorderService.ACTION_SWITCH_ROUTE
+                        putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
+                    })
+                } catch (e: Exception) {
+                    Toast.makeText(this, "切換音源失敗：${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                actualSource = source
+            }
+            renderAudioState()
         }
         updateUIState()
     }
@@ -128,16 +167,17 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "需要麥克風權限才能錄音", Toast.LENGTH_SHORT).show()
             return
         }
-        val source = when (toggleSource.checkedButtonId) {
-            R.id.btnSourceBluetooth -> AudioRouteManager.AudioSource.BLUETOOTH_SCO
-            R.id.btnSourceWired -> AudioRouteManager.AudioSource.WIRED_HEADSET
-            else -> AudioRouteManager.AudioSource.BUILTIN_MIC
+        val source = prefSource()
+        try {
+            // startForegroundService 為 API 26 新增；API 19~25 直接呼叫會 NoSuchMethodError
+            Compat.startServiceCompat(this, Intent(this, AudioRecorderService::class.java).apply {
+                action = AudioRecorderService.ACTION_START
+                putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
+            })
+        } catch (e: Exception) {
+            // Android 12+ 背景啟動限制、14+ 麥克風前台服務限制：不可讓 App 因此崩潰
+            Toast.makeText(this, "無法啟動錄音服務：${e.message}", Toast.LENGTH_LONG).show()
         }
-        // startForegroundService 為 API 26 新增；API 19~25 直接呼叫會 NoSuchMethodError
-        Compat.startServiceCompat(this, Intent(this, AudioRecorderService::class.java).apply {
-            action = AudioRecorderService.ACTION_START
-            putExtra(AudioRecorderService.EXTRA_AUDIO_SOURCE, source.ordinal)
-        })
     }
 
     private fun togglePauseResume() {
@@ -168,19 +208,80 @@ class MainActivity : AppCompatActivity() {
         if (isRecording) {
             btnStart.visibility = MaterialButton.GONE; btnPause.visibility = MaterialButton.VISIBLE; btnStop.visibility = MaterialButton.VISIBLE; btnBookmark.isEnabled = true
             if (isPaused) {
-                tvStatus.text = "已暫停"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.purple_200))
+                tvStatus.text = "已暫停"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.status_paused))
                 btnPause.text = "繼續"; btnPause.setIconResource(android.R.drawable.ic_media_play)
                 tvStreamInfo.text = "串流：暫停中"
             } else {
-                tvStatus.text = "錄音中"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.red))
+                tvStatus.text = "錄音中"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.status_recording))
                 btnPause.text = "暫停"; btnPause.setIconResource(android.R.drawable.ic_media_pause)
                 tvStreamInfo.text = buildStreamInfo()
             }
         } else {
             btnStart.visibility = MaterialButton.VISIBLE; btnPause.visibility = MaterialButton.GONE; btnStop.visibility = MaterialButton.GONE; btnBookmark.isEnabled = false
-            tvStatus.text = "待命"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.green))
+            tvStatus.text = "待命"; tvStatus.setTextColor(ContextCompat.getColor(this, R.color.status_idle))
             tvStreamInfo.text = "串流：未啟動"
         }
+        renderAudioState()
+    }
+
+    // ───────────────────────── 音源／麥克風狀態 ─────────────────────────
+
+    private fun label(s: AudioRouteManager.AudioSource) = when (s) {
+        AudioRouteManager.AudioSource.BLUETOOTH_SCO -> "藍牙"
+        AudioRouteManager.AudioSource.WIRED_HEADSET -> "有線耳機"
+        else -> "本機（手機內建麥克風）"
+    }
+
+    /** 「source_changed」extra 格式：偏好,實際。 */
+    private fun onSourceChanged(extra: String?) {
+        val parts = (extra ?: "").split(",")
+        val pref = runCatching { AudioRouteManager.AudioSource.valueOf(parts.getOrNull(0) ?: "") }.getOrNull()
+        val actual = runCatching { AudioRouteManager.AudioSource.valueOf(parts.getOrNull(1) ?: "") }
+            .getOrDefault(AudioRouteManager.AudioSource.BUILTIN_MIC)
+        val wasFallback = actualSource != (pref ?: prefSource()) && pref != null
+        actualSource = actual
+        val p = pref ?: prefSource()
+        if (actual != p) {
+            // 偏好的裝置不可用：只是暫時換成內建，偏好保留
+            restoringToast = true
+            Toast.makeText(this, "「${label(p)}」沒有可用的麥克風（或已斷線），暫時改用手機內建麥克風，接回後自動恢復", Toast.LENGTH_LONG).show()
+        } else if (restoringToast || wasFallback) {
+            restoringToast = false
+            Toast.makeText(this, "已恢復使用「${label(p)}」", Toast.LENGTH_SHORT).show()
+        }
+        renderAudioState()
+    }
+
+    /** 「mic_state」extra 格式：是否靜音,收音類型,其他App數。 */
+    private fun onMicState(extra: String?) {
+        val parts = (extra ?: "").split(",")
+        micSilent = parts.getOrNull(0) == "true"
+        micOthers = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        renderAudioState()
+    }
+
+    /** 在狀態卡顯示：目前實際收音來源、是否正常有聲音、有沒有其他 App 同時收音。 */
+    private fun renderAudioState() {
+        if (!::tvAudioState.isInitialized) return
+        val pref = prefSource()
+        val actual = if (isRecording) actualSource else pref
+        val lines = ArrayList<String>()
+        var warn = false
+        lines.add("收音來源：${label(actual)}")
+        if (isRecording && actual != pref) {
+            lines.add("⚠ 你選的是「${label(pref)}」，目前沒有可用的麥克風，暫用手機麥克風；接回後自動恢復")
+            warn = true
+        }
+        if (isRecording && !isPaused) {
+            if (micSilent) {
+                lines.add("⚠ 目前收到的是靜音：麥克風被系統或其他 App 佔用（已自動嘗試切換收音模式）")
+                warn = true
+            } else if (micOthers > 0) {
+                lines.add("同時有 $micOthers 個 App 在收音，目前共用中、錄音有聲音")
+            }
+        }
+        tvAudioState.text = lines.joinToString("\n")
+        tvAudioState.setTextColor(ContextCompat.getColor(this, if (warn) R.color.status_warning else R.color.text_secondary))
     }
 
     /**
@@ -191,19 +292,24 @@ class MainActivity : AppCompatActivity() {
     private fun updateStorageInfo() {
         val dir = getExternalFilesDir("recordings")
         Thread {
-            val store = com.surveillance.audio.storage.StoreFactory.create(this)
-            val entries = store.list()
-            val total = entries.sumOf { it.sizeBytes }
-            val staged = (dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()).size
-            // 一併顯示真實路徑：錄音存在 /Android/data/... ，
-            // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
-            val text = String.format(
-                "%.2f MB (%d 個檔案)\n存放於 %s%s",
-                total / (1024.0 * 1024.0), entries.size,
-                com.surveillance.audio.storage.StoreFactory.effectiveDescription(this),
-                if (staged > 0) "\n暫存區尚有 $staged 個待發布" else ""
-            )
-            runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
+            // 裸 Thread 一旦拋出例外會直接殺掉整個 App，所以整段包起來
+            try {
+                val store = com.surveillance.audio.storage.StoreFactory.create(this)
+                val entries = store.list()
+                val total = entries.sumOf { it.sizeBytes }
+                val staged = (dir?.listFiles { _, n -> n.endsWith(".aac") } ?: emptyArray()).size
+                // 一併顯示真實路徑：錄音存在 /Android/data/... ，
+                // Android 11 起檔案總管無法進入該目錄，不寫出來使用者會以為檔案消失了。
+                val text = String.format(
+                    "%.2f MB (%d 個檔案)\n存放於 %s%s",
+                    total / (1024.0 * 1024.0), entries.size,
+                    com.surveillance.audio.storage.StoreFactory.effectiveDescription(this),
+                    if (staged > 0) "\n暫存區尚有 $staged 個待發布" else ""
+                )
+                runOnUiThread { if (!isFinishing && !isDestroyed) tvStorageInfo.text = text }
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "統計儲存用量失敗", e)
+            }
         }.start()
     }
 
@@ -259,12 +365,28 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) ActivityCompat.requestPermissions(this, missing.toTypedArray(), 100)
     }
 
-    private fun requestBatteryOptimization() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+    /**
+     * 電池最佳化白名單請求。
+     *
+     * 舊版每次開啟 App 只要還沒加入白名單就再跳一次，而且 startActivity 沒有保護：
+     * 部分 ROM／Android Go 版本沒有這個設定頁，會直接 ActivityNotFoundException 而閃退。
+     * 現在：只在第一次問；找不到頁面就退回電池最佳化清單，再不行就略過。
+     */
+    private fun requestBatteryOptimizationOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !Compat.hasBatteryOptimization) return
+        try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (Compat.hasBatteryOptimization && !pm.isIgnoringBatteryOptimizations(packageName)) {
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            val sp = getSharedPreferences("ui_state", Context.MODE_PRIVATE)
+            if (sp.getBoolean("battery_asked", false)) return
+            sp.edit().putBoolean("battery_asked", true).apply()
+            try {
                 startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:$packageName") })
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
+        } catch (e: Exception) {
+            android.util.Log.w("MainActivity", "無法開啟電池最佳化設定", e)
         }
     }
 
@@ -279,6 +401,8 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED), RECEIVER_NOT_EXPORTED)
         } else { registerReceiver(statusReceiver, IntentFilter(AudioRecorderService.ACTION_STATUS_CHANGED)) }
+        // 三星 One UI／小米／Android Go 等容易在背景中斷錄音的 ROM：提醒一次
+        if (OemPowerGuide.shouldShow(this)) OemPowerGuide.show(this)
     }
 
     /**
@@ -289,6 +413,12 @@ class MainActivity : AppCompatActivity() {
     private fun syncStateFromService() {
         isRecording = AudioRecorderService.isActivelyRecording
         isPaused = isRecording && AudioRecorderService.isPausedState
+        // 清單固定顯示「使用者的選擇」；實際來源與麥克風狀態另外顯示在狀態卡
+        val pref = prefSource()
+        if (toggleSource.checkedButtonId != idOf(pref)) toggleSource.check(idOf(pref))
+        actualSource = if (isRecording) AudioRouteManager.lastActualSource else pref
+        micSilent = isRecording && AudioRecorderService.micSilentStatic
+        micOthers = if (isRecording) AudioRecorderService.micOthersStatic else 0
         updateUIState()
     }
 
