@@ -1,0 +1,282 @@
+1. 致命级问题 (Critical) – 数据丢失或崩溃风险
+🔴 C1 – StorageManager 清理时会删除正在录音的文件
+位置: StorageManager.kt 的 cleanupOldRecordings() 和 cleanupByStorageLimit()
+
+描述: 这两个方法遍历 recordings 目录下所有 .aac 文件，按最后修改时间或存储容量进行删除，没有排除当前正在写入的文件（activeRecordingPaths）。这会导致正在录音的分片或 Bookmark 文件被意外删除，造成数据丢失。
+
+修复: 在删除前检查文件绝对路径是否在 SettingsManager.activeRecordingPaths 中，若在则跳过。
+
+🔴 C2 – AacAudioEncoder 中 encode() 可能丢失数据
+位置: AacAudioEncoder.kt 的 encode() 方法
+
+描述:
+
+使用 while (bytesWritten < length) 循环尝试将所有 PCM 数据送入 input buffer，但每次循环若 dequeueInputBuffer 超时（INPUT_TIMEOUT_US 10ms），会递增 starvedRetries，达到 50 次后直接 break，剩余未写入的数据被丢弃。
+
+若编码器突然繁忙（如 CPU 负载高），正常情况也可能超时，导致音频片段丢失。
+
+修复:
+
+增加循环重试次数（或无限重试，但需避免死循环）。
+
+使用 dequeueInputBuffer 的 timeout 设置为 0 或更短，立即返回，并在外层循环中持续尝试。
+
+若无法写入，可考虑阻塞等待（withTimeout），但需平衡性能。
+
+🔴 C3 – ChunkedAudioRecorder 协程作用域管理不当导致内存泄漏
+位置: ChunkedAudioRecorder.kt 的 start() 和 cleanup()
+
+描述:
+
+每次 start() 都会创建新的 CoroutineScope，但旧 scope 未显式取消（cleanup() 中取消，但旧 scope 可能仍在运行）。
+
+recordJob 在 finally 中调用 cleanup()，而 cleanup() 会取消当前 scope，导致 recordJob 本身也被取消，可能造成死锁或资源未完全释放。
+
+修复:
+
+使用一个独立的 Job 控制录音循环，不要直接取消整个 scope。
+
+cleanup() 只取消 recordJob 和 bookmarkJob，不取消包含它们的父 scope。
+
+🔴 C4 – CircularPcmBuffer.dumpTo() 快照复制可能导致 OOM
+位置: CircularPcmBuffer.kt 的 dumpTo()
+
+描述:
+
+预录音频长度为 180 秒，采样率 44.1kHz，立体声，数据量约为 180 * 44100 * 4 ≈ 31.8 MB。该方法在 synchronized 内复制整个缓冲区到新 ByteArray，可能频繁分配大块内存，触发 GC 或 OOM。
+
+修复:
+
+改为逐段读取数据，直接调用 sink 而不分配完整拷贝。
+
+或使用 ByteBuffer 重用。
+
+🔴 C5 – PipedOutputStream 在 HTTP 流中可能阻塞导致录音卡住
+位置: AudioStreamingServer.kt 的 ClientStreamer
+
+描述:
+
+PipedOutputStream 的 write() 是阻塞的，当客户端读取缓慢或断开连接时，写入线程（协程）会阻塞在 outputStream.write(frame) 上。
+
+虽然每个客户端有独立协程，但若大量客户端阻塞，可能导致 broadcast() 的 forEach 等待，影响其他客户端。
+
+修复:
+
+改用 java.nio.channels.Pipe 或 BlockingQueue + ByteBuffer。
+
+在协程中对 write 设置超时，超时则关闭该客户端。
+
+2. 高优先级问题 (High) – 功能异常或兼容性风险
+🟠 H1 – AudioRouteManager 蓝牙 SCO 切换状态不一致
+位置: AudioRouteManager.kt 的 switchRoute() 和 enableBluetoothSco()
+
+描述:
+
+若 enableBluetoothSco() 失败，会将 currentSource 强行设为 BUILTIN_MIC，但此时可能已经调用过 bindDevice 并设置了设备，导致状态混乱。
+
+setCommunicationDevice (API 31+) 和旧版 startBluetoothSco() 混用，可能相互干扰。
+
+修复:
+
+统一采用条件分支，避免混合调用。
+
+若 SCO 启用失败，确保完全清理蓝牙状态。
+
+🟠 H2 – AudioRecord 错误处理可能导致 CPU 占用飙升
+位置: ChunkedAudioRecorder.kt 主循环
+
+描述:
+
+当 audioRecord.read() 返回 ERROR_INVALID_OPERATION 或 ERROR_BAD_VALUE 时，会休眠 50ms 后继续循环，但若该错误持续（如设备问题），会不断循环，占用 CPU。
+
+修复:
+
+如果连续错误次数过多（超过阈值），应停止录音并报告错误，避免死循环。
+
+🟠 H3 – AudioRecord 设备切换后 preferredDevice 设置无效
+位置: AudioRouteManager.bindDevice()
+
+描述:
+
+AudioRecord.preferredDevice 通常在 AudioRecord 启动前设置才有效，但 switchRoute 在录音进行中调用，设置后不会立即生效，需要重启 AudioRecord。
+
+修复:
+
+当切换音频源时，应停止并重新创建 AudioRecord（或通过 setPreferredDevice 结合 startRecording 重新启动）。目前只设置 preferredDevice，录音不会重新配置。
+
+🟠 H4 – BootReceiver 启动服务在 Android 14+ 可能抛出 ForegroundServiceStartNotAllowedException
+位置: BootReceiver.kt
+
+描述:
+
+虽然捕获了异常并通知用户，但服务未成功启动，用户需手动点击通知，体验差。
+
+修复:
+
+考虑使用 JobScheduler 或 AlarmManager 延迟启动，避开限制窗口。
+
+或者使用 startForegroundService 后立即调用 startForeground。
+
+🟠 H5 – StorageManager 清理旧文件时未检查文件是否正在上传
+位置: StorageManager.kt 的 cleanupOldRecordings()
+
+描述:
+
+即使文件已不在 activeRecordingPaths，但可能尚未上传完成（AudioUploadWorker 正在处理），删除会导致上传失败。
+
+修复:
+
+检查文件是否正在被上传（可通过 WorkManager 的 getWorkInfosByTag 查询），跳过正在上传的文件。
+
+🟠 H6 – AacAudioEncoder.stop() 可能丢失 EOS 前的最后几帧
+位置: AacAudioEncoder.kt 的 stopLocked()
+
+描述:
+
+若 dequeueInputBuffer 失败（返回 -1），则不会发送 EOS 标志，直接调用 drainOutput(false) 后释放编解码器，导致部分编码数据未输出。
+
+修复:
+
+应循环尝试发送 EOS，直到成功，或设置最大重试次数后强制停止，但尽量保证数据完整。
+
+3. 中等问题 (Medium) – 稳健性与用户体验
+🟡 M1 – MainActivity.getLocalIpAddress() 网络遍历耗时
+位置: MainActivity.kt 的 getLocalIpAddress()
+
+描述:
+
+在 UI 线程调用，可能因网络接口多而阻塞（虽然只有一次）。
+
+修复:
+
+在协程或后台线程获取 IP，更新 UI。
+
+🟡 M2 – RecordHistoryActivity 和 MainActivity 文件列表加载未考虑 activeRecordingPaths 状态
+位置: RecordHistoryActivity.loadRecordings() 和 MainActivity.syncAll()
+
+描述:
+
+历史列表显示全部文件，但未区分当前正在录制的分片（可能不完整）。
+
+修复:
+
+在列表中标注“录制中”或过滤掉活动文件。
+
+🟡 M3 – AudioUploadWorker 上传大文件可能导致 ANR 或内存消耗
+位置: AudioUploadWorker.kt 的 doWork()
+
+描述:
+
+使用 File.inputStream().copyTo(out) 未指定缓冲区大小，可能使用默认 8KB，大文件上传慢。
+
+修复:
+
+指定缓冲区大小（如 64KB），并考虑分段上传。
+
+🟡 M4 – 活动文件路径 (activeRecordingPaths) 在异常退出后残留
+位置: SettingsManager 和 ChunkedAudioRecorder
+
+描述:
+
+若 App 被强杀，activeRecordingPaths 中的文件路径可能仍然存在，但实际已不完整，影响后续上传。
+
+修复:
+
+在 App 启动或服务启动时，检查这些文件是否真实存在且大小有效，若无效则移除。
+
+🟡 M5 – InterruptReceiver 低电量广播可能触发过于频繁
+位置: InterruptReceiver.kt
+
+描述:
+
+系统发送 ACTION_BATTERY_LOW 可能多次，每次都会发送中断信号，导致不必要的分块。
+
+修复:
+
+使用标志位限制在低电量状态下只触发一次。
+
+4. 低优先级 / 代码风格问题
+🟢 L2 – 硬编码端口 8080
+AudioStreamingServer 写死端口，若端口被占用则启动失败。
+
+建议动态分配或允许配置。
+
+🟢 L3 – 部分异常仅 Log.e，无用户提示
+很多 catch 块仅记录日志，用户无感知，可能导致录音失败但 UI 仍显示运行中。
+
+建议通过广播或回调通知 UI。
+
+5. 总结与建议
+问题编号	严重程度	概述	修复状态
+C1	Critical	StorageManager 删除活动文件	必须立即修复
+C2	Critical	encode() 丢数据	必须立即修复
+C3	Critical	协程作用域泄漏	必须立即修复
+C4	Critical	环形缓冲区 OOM	必须立即修复
+C5	Critical	流阻塞	必须立即修复
+H1	High	路由状态不一致	高优先级
+H2	High	错误处理死循环	高优先级
+H3	High	音频设备切换无效	高优先级
+H4	High	开机启动兼容性	高优先级
+H5	High	删除正在上传的文件	高优先级
+H6	High	EOS 数据丢失	高优先级
+M1-M5	Medium	性能/用户体验	建议修复
+L1-L3	Low	代码风格	可选修复
+附：快速修复示例（关键点）
+修复 C1 – 删除前检查活动文件
+kotlin
+private fun recordingFilesNotActive(): List<File> {
+    val active = settings.activeRecordingPaths
+    return recordingDir.listFiles { _, name -> name.endsWith(".aac") }
+        ?.filter { it.absolutePath !in active }
+        ?: emptyList()
+}
+修复 C2 – 增加写入重试机制
+kotlin
+var retries = 0
+while (bytesWritten < length && retries < 100) {
+    val inputIndex = codec.dequeueInputBuffer(0)
+    if (inputIndex >= 0) {
+        // 写入数据
+        bytesWritten += ...
+        retries = 0
+    } else {
+        retries++
+        if (retries > 50) {
+            // 放弃，记录警告
+            break
+        }
+        // 短暂延迟以避免忙等
+        Thread.sleep(1)
+    }
+}
+修复 C3 – 分离录音 Job 与 Scope
+kotlin
+private val recorderJob = Job()
+private val scope = CoroutineScope(Dispatchers.IO + recorderJob)
+// 在 cleanup 中只取消 recorderJob，不取消整个 scope
+修复 C4 – 分段 dump
+kotlin
+fun dumpTo(sink: (ByteArray, Int, Int, Long) -> Unit) {
+    synchronized(lock) {
+        // 分段读取，每段最多 16KB
+        var readPos = start
+        while (size > 0) {
+            val chunk = min(size, 16384)
+            val temp = ByteArray(chunk)
+            // 循环读取...
+            sink(temp, 0, chunk, pts)
+            size -= chunk
+        }
+    }
+}
+修复 C5 – 使用超时
+kotlin
+withTimeoutOrNull(5000) {
+    outputStream.write(frame)
+    outputStream.flush()
+} ?: run {
+    // 超时则关闭客户端
+    close()
+}
+以上为完整除错报告。建议按优先级逐一修复，重点解决 Critical 和 High 级别问题，确保录音数据的完整性和稳定性。
+
