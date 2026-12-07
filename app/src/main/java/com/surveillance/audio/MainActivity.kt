@@ -377,7 +377,14 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             if (Compat.hasBatteryOptimization && !pm.isIgnoringBatteryOptimizations(packageName)) {
-                startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:$packageName") })
+                // 本方法在 onCreate 裡執行。Go 版／精簡 ROM 可能沒有這個系統設定頁，
+                // startActivity 會丟 ActivityNotFoundException，沒接住整個 App 就打不開
+                // （冒煙測試重現過）。請求不到只是少了一次白名單提示，不影響錄音。
+                try {
+                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:$packageName") })
+                } catch (e: Exception) {
+                    android.util.Log.w("MainActivity", "此系統沒有電池最佳化設定頁，略過", e)
+                }
             }
         }
     }

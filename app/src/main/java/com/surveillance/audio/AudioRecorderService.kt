@@ -655,7 +655,8 @@ class AudioRecorderService : Service() {
         val streaming = streamingServer != null
         val seg = RecordingStats.segment.coerceAtLeast(1)
         val b = NotificationCompat.Builder(this, SurveillanceApp.CHANNEL_ID)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            // setForegroundServiceBehavior 需要 androidx.core 1.7.0+，本專案鎖 1.6.0，保留會編譯失敗。
+            // 它只是「Android 12+ 前景通知立即顯示」的提示，拿掉不影響錄音（通知最多延後約 10 秒出現）。
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_pause, "停止", stopPi)
             .setOnlyAlertOnce(true)
