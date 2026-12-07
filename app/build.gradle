@@ -34,6 +34,8 @@ android {
         // 使用 Compat 集中處理版本分支，個別呼叫點的 NewApi 誤報予以關閉
         disable 'GradleDependency'
     }
+    // 啟動冒煙測試（Robolectric）需要把資源打進單元測試的 classpath
+    testOptions { unitTests { includeAndroidResources = true } }
 }
 dependencies {
     // ⚠ 以下版本刻意選用仍支援 minSdk 14~19 的較舊版；
@@ -57,4 +59,9 @@ dependencies {
     // 函式庫 minSdk 24，Manifest 以 tools:overrideLibrary 放行；只在 API 30+ 才會被載入。
     implementation 'dev.rikka.shizuku:api:13.1.5'
     implementation 'dev.rikka.shizuku:provider:13.1.5'
+
+    // 只用於 src/test 的啟動冒煙測試，不會進 APK。第一次跑會下載約 255MB 的模擬 Android 映像。
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.11.1'
+    testImplementation 'androidx.test:core:1.5.0'
 }
