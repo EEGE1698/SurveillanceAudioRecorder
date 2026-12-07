@@ -36,6 +36,13 @@
             android:title="單聲道"
             android:summary="開啟可節省一半空間"
             android:defaultValue="true"/>
+        <ListPreference
+            android:key="capture_source"
+            android:title="收音模式"
+            android:entries="@array/capture_source_entries"
+            android:entryValues="@array/capture_source_values"
+            android:defaultValue="AUTO"
+            app:useSimpleSummaryProvider="true"/>
     </PreferenceCategory>
 
     <PreferenceCategory android:title="錄製設定">

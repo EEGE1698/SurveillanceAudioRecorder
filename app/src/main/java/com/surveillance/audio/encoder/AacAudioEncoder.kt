@@ -109,15 +109,20 @@ class AacAudioEncoder(
                     @Suppress("DEPRECATION")
                     legacyOutputBuffers = codec.outputBuffers
                 }
+                // 全部成功才寫入欄位
                 outputStream = stream
                 mediaCodec = codec
                 isActive = true
             } catch (e: Exception) {
+                Log.e(TAG, "Encoder 啟動失敗，回捲已建立的資源", e)
                 try { codec?.release() } catch (_: Exception) {}
                 try { stream?.close() } catch (_: Exception) {}
-                outputFile.delete()
+                outputFile.delete()   // v15：不留 0 位元組殘檔
+                mediaCodec = null
+                outputStream = null
                 legacyInputBuffers = null
                 legacyOutputBuffers = null
+                isActive = false
                 throw e
             }
         }

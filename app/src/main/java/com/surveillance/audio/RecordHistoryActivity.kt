@@ -98,27 +98,37 @@ class RecordHistoryActivity : AppCompatActivity() {
      */
     private fun loadRecordings() {
         Thread {
-            val store = StoreFactory.create(this)
-            val published = store.list()
-            val staging = StoreFactory.staging(this)
-            // 只有帳本中 publishPending 的才是「待發布」（目的地還沒有副本）。
-            // 已發布、只是在等雲端備份的暫存檔，目的地已有一份，不重複列出。
-            val pendingSet = RecordingLedger.publishPendingPaths(this).toSet()
-            val pending = if (store.describe() == staging.describe()) emptyList()
-                          else staging.list()
-                              .filter { it.file?.absolutePath in pendingSet }
-                              .map { it.copy(pending = true) }
-            val all = published + pending
-            val desc = StoreFactory.effectiveDescription(this)
-            val meta = try { CallMeta.all(this) } catch (_: Throwable) { emptyMap() }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                allEntries = all
-                loaded = true
-                pendingCount = pending.size
-                locationDesc = desc
-                adapter.setCallMeta(meta)
-                applyFilter()
+            // 裸 Thread 一旦拋出例外會直接殺掉整個 App（含正在背景錄音的服務所在程序），
+            // 所以整段都要包起來，失敗時只顯示原因。
+            try {
+                val store = StoreFactory.create(this)
+                val published = store.list()
+                val staging = StoreFactory.staging(this)
+                // 只有帳本中 publishPending 的才是「待發布」（目的地還沒有副本）。
+                // 已發布、只是在等雲端備份的暫存檔，目的地已有一份，不重複列出。
+                val pendingSet = RecordingLedger.publishPendingPaths(this).toSet()
+                val pending = if (store.describe() == staging.describe()) emptyList()
+                              else staging.list()
+                                  .filter { it.file?.absolutePath in pendingSet }
+                                  .map { it.copy(pending = true) }
+                val all = published + pending
+                val desc = StoreFactory.effectiveDescription(this)
+                val meta = try { CallMeta.all(this) } catch (_: Throwable) { emptyMap() }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    allEntries = all
+                    loaded = true
+                    pendingCount = pending.size
+                    locationDesc = desc
+                    adapter.setCallMeta(meta)
+                    applyFilter()
+                }
+            } catch (e: Throwable) {
+                android.util.Log.w("RecordHistory", "載入錄音清單失敗", e)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    tvLocation?.text = "存放位置：讀取失敗（${e.javaClass.simpleName}）"
+                }
             }
         }.start()
     }
@@ -214,10 +224,15 @@ class RecordHistoryActivity : AppCompatActivity() {
             .setMessage("確定刪除「${entry.name}」？此操作無法復原。")
             .setPositiveButton("刪除") { _, _ ->
                 Thread {
-                    val store = if (entry.pending) StoreFactory.staging(this) else StoreFactory.create(this)
-                    val ok = store.delete(entry)
-                    if (ok) entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
-                    if (ok) CallMeta.remove(this, entry.name)
+                    var ok = false
+                    try {
+                        val store = if (entry.pending) StoreFactory.staging(this) else StoreFactory.create(this)
+                        ok = store.delete(entry)
+                        if (ok) entry.file?.let { RecordingLedger.forget(this, it.absolutePath) }
+                        if (ok) CallMeta.remove(this, entry.name)
+                    } catch (e: Throwable) {
+                        android.util.Log.w("RecordHistory", "刪除失敗", e)
+                    }
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, if (ok) "已刪除" else "刪除失敗", Toast.LENGTH_SHORT).show()

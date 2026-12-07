@@ -7,6 +7,7 @@
 <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="目前狀態" android:textSize="12sp" android:textColor="@color/text_secondary"/>
 <TextView android:id="@+id/tvStatus" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="待命" android:textSize="28sp" android:textStyle="bold" android:textColor="@color/green" android:layout_marginTop="4dp"/>
 <TextView android:id="@+id/tvStreamInfo" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="串流：未啟動" android:textSize="13sp" android:textColor="@color/teal_200" android:layout_marginTop="8dp" android:fontFamily="monospace"/>
+<TextView android:id="@+id/tvAudioState" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="" android:textSize="12sp" android:textColor="@color/text_secondary" android:layout_marginTop="8dp" android:lineSpacingExtra="2dp"/>
 <TextView android:id="@+id/tvRecMeter" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="" android:textSize="15sp" android:textStyle="bold" android:textColor="@color/text_primary" android:layout_marginTop="10dp" android:fontFamily="monospace" android:visibility="gone"/>
 <ProgressBar android:id="@+id/progressLevel" style="?android:attr/progressBarStyleHorizontal" android:layout_width="match_parent" android:layout_height="8dp" android:layout_marginTop="6dp" android:max="100" android:progress="0" android:visibility="gone"/>
 </LinearLayout></com.google.android.material.card.MaterialCardView>

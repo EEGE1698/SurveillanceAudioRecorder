@@ -142,12 +142,34 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                     return@withContext failed(file, "寫入後長度一直不符")
                 }
 
-                // 原子替換：確認完整後才動正式檔名
-                existing?.delete()
+                // 替換正式檔。SAF 沒有真正的原子 replace，各家 provider 的 renameTo()
+                // 行為也不保證一致，所以要排出「任何一步失敗都還留著一份完整資料」的順序：
+                //   1. 舊備份先改名為 .old 保留（不是直接刪）
+                //   2. part 改名為正式檔名
+                //   3. 都成功才刪 .old
+                // 失敗時還原舊檔，且絕不刪除已驗證完整的 part。
+                // 原本「先刪舊檔、rename 失敗再刪 part」會讓兩份同時消失。
+                val oldName = file.name + OLD_SUFFIX
+                var oldKept = false
+                if (existing != null) {
+                    try { dir.findFile(oldName)?.delete() } catch (_: Exception) {}
+                    oldKept = try { existing.renameTo(oldName) } catch (_: Exception) { false }
+                    if (!oldKept) {
+                        try { existing.delete() } catch (_: Exception) {}
+                    }
+                }
+
                 if (!partFile.renameTo(file.name)) {
                     Log.e(TAG, "更名失敗：${file.name}")
                     partFile.delete()
+                    // 舊備份先前被改名成 .old 保留：改回原名，雲端那份舊備份才不會從正式檔名上消失
+                    if (oldKept) {
+                        try { dir.findFile(oldName)?.renameTo(file.name) } catch (_: Exception) {}
+                    }
                     return@withContext failed(file, "備份檔一直無法更名")
+                }
+                if (oldKept) {
+                    try { dir.findFile(oldName)?.delete() } catch (_: Exception) {}
                 }
 
                 Log.d(TAG, "備份成功: ${file.name} ($written bytes)")
@@ -214,12 +236,22 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
                 part.delete()
                 return failed(file, "寫入後長度一直不符")
             }
-            if (target.exists()) target.delete()
+            // 與 SAF 路徑相同的安全順序：舊檔先改名保留 → part 改名 → 才刪舊檔
+            val old = File(dir, file.name + OLD_SUFFIX)
+            var oldKept = false
+            if (target.exists()) {
+                if (old.exists()) old.delete()
+                oldKept = target.renameTo(old)
+                if (!oldKept) target.delete()
+            }
             if (!part.renameTo(target)) {
                 Log.e(TAG, "更名失敗：${file.name}")
                 part.delete()
+                // 舊備份先前被改名成 .old 保留：改回原名，不要讓舊備份從正式檔名上消失
+                if (oldKept) old.renameTo(target)
                 return failed(file, "備份檔一直無法更名")
             }
+            if (oldKept) old.delete()
             Log.d(TAG, "備份成功（公開資料夾）: ${file.name}")
             finishStaging(file)
             Result.success()
@@ -294,6 +326,8 @@ class AudioUploadWorker(context: Context, params: WorkerParameters) : CoroutineW
         const val KEY_FILE_PATH = "file_path"
         private const val TAG = "AudioUploadWorker"
         private const val PART_SUFFIX = ".part"
+        /** 替換正式檔期間，舊備份暫時改用的檔名（成功後才刪除） */
+        private const val OLD_SUFFIX = ".old"
         private const val COPY_BUFFER = 64 * 1024
 
         /** 暫存檔的刪除由帳本與 StagingJanitor 統一決定，此處不需要參數。 */

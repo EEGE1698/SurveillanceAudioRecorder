@@ -10,10 +10,10 @@ android {
         // Android 4.4 KitKat。19 也是 AGP 8.x 支援的最低值。
         minSdk 19
         targetSdk 34
-        // v20_git 原始碼裡這兩行還是初始值（1 / 1.0.0）。手機上已裝 1.0.18（versionCode 18），
-        // Android 不允許用較低的 versionCode 覆蓋安裝，所以建置時改成 20（對應 README 的 v20）。
-        versionCode 20
-        versionName "1.0.20"
+        // v21：把 1.0.18 線（2026-10-13，SUGAR Y13s 實機驗證過的穩定性修正）併進 v20 線。
+        // versionCode 必須大於手機上已裝的 1.0.18（18）與 v20（20），Android 才允許直接覆蓋安裝。
+        versionCode 21
+        versionName "1.0.21"
         // minSdk < 21 沒有原生 multidex，相依函式庫加總會超過 64K 方法上限
         multiDexEnabled true
     }

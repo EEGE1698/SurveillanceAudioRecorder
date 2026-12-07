@@ -13,10 +13,13 @@
         <item name="android:windowBackground">@color/dark_bg</item>
         <item name="android:statusBarColor">@color/dark_bg</item>
         <item name="android:navigationBarColor">@color/dark_bg</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
     </style>
 
     <style name="AppButton" parent="Widget.MaterialComponents.Button">
         <item name="android:textColor">@color/btn_text</item>
         <item name="android:textAllCaps">false</item>
+        <item name="cornerRadius">14dp</item>
     </style>
 </resources>

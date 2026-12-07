@@ -25,6 +25,25 @@ class SettingsManager(context: Context) {
         get() = p.getBoolean("mono", true)
         set(v) = p.edit().putBoolean("mono", v).apply()
 
+    /**
+     * 收音來源類型（MediaRecorder.AudioSource）：MIC / VOICE_RECOGNITION / UNPROCESSED /
+     * CAMCORDER / VOICE_COMMUNICATION / VOICE_PERFORMANCE。
+     * 不同類型在「多個 App 同時收音」時，系統與廠商 HAL 的處理可能不同，所以做成可設定。
+     */
+    var captureSource: String
+        get() = p.getString("capture_source", "AUTO") ?: "AUTO"
+        set(v) = p.edit().putString("capture_source", v).apply()
+
+    /** AUTO 模式下，上次確認「有聲音」的收音來源類型，下次錄音直接從它開始。 */
+    var workingCaptureSource: String
+        get() = p.getString("working_capture_source", "") ?: ""
+        set(v) = p.edit().putString("working_capture_source", v).apply()
+
+    /** 使用者選擇的音源偏好（BUILTIN_MIC / BLUETOOTH_SCO / WIRED_HEADSET）。斷線時只暫時改用內建，偏好不變。 */
+    var audioSourcePref: String
+        get() = p.getString("audio_source_pref", "BUILTIN_MIC") ?: "BUILTIN_MIC"
+        set(v) = p.edit().putString("audio_source_pref", v).apply()
+
     var cloudBackupEnabled: Boolean
         get() = p.getBoolean("cloud_backup", true)
         set(v) = p.edit().putBoolean("cloud_backup", v).apply()

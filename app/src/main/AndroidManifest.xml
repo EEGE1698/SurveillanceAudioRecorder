@@ -33,6 +33,10 @@
          但沒有任何程式碼用它、執行期也從不請求，多餘的權限只會讓安裝時的權限清單變長。 -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
 
+    <!-- 內部控制廣播的簽章保護：僅同簽章（本 App）可發送，防止其他 App 偽造 FATAL_ERROR/INTERRUPT 干擾錄音 -->
+    <permission android:name="com.surveillance.audio.permission.INTERNAL_BROADCAST" android:protectionLevel="signature"/>
+    <uses-permission android:name="com.surveillance.audio.permission.INTERNAL_BROADCAST"/>
+
     <application
         android:name=".SurveillanceApp"
         android:allowBackup="false"
