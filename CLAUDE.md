@@ -38,7 +38,8 @@
 
 1. `sh ./gradlew ... testDebugUnitTest`：Robolectric 啟動冒煙測試（`app/src/test/.../smoke/`），模擬
    Android 10 與 14。第一次會下載約 255MB 的模擬 Android 映像，之後約 1～2 分鐘。
-2. widget 型別對照：每個 `findViewById<T>(R.id.x)` 的 T 要等於、或是版面元件類別的父類別。
+2. widget 型別對照：在專案根目錄跑 `python -I verify/tools/typecheck.py .`（要用 UTF-8：`PYTHONUTF8=1`）。
+   每個 `findViewById<T>(R.id.x)` 的 T 要等於、或是版面元件類別的父類別。
    在 `Theme.MaterialComponents.*.Bridge` 主題下，`<Button>` 會變成 AppCompatButton，**不是** MaterialButton。
    做這種檢查的程式自己也要驗證：拿已知會壞的版本跑一次必須報錯，掃到 0 個檔案要視為失敗。
 3. `aapt2 dump badging`（versionCode／versionName）與 `apksigner verify --print-certs`（簽章指紋要和上一版相同）。
