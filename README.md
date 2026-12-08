@@ -13,7 +13,15 @@
 
 ## 介紹
 
-一支只用麥克風的 Android 監控式錄音 App，支援 Android 4.4 起的所有版本，幾乎所有 Android 裝置都能執行。適合把手機放著、讓它持續錄音的情境：開始後在背景不間斷地錄，依時長切成一個個檔案，預設存在音樂資料夾，不會循環覆蓋，也不會自動刪除；錄音的同時，可以在區網內即時串流收聽，連上 Wi-Fi 時再把新錄音備份出去。為了不間斷，App 使用前台服務和喚醒鎖維持運作；遇到來電、電量過低、App 被滑掉、服務被系統回收時，會先把當下那一段存好；看門狗會定時檢查，發現錄音被系統強制結束就重新啟動。全程不錄影。
+一支只用麥克風的 Android 監控式錄音 App，**支援 Android 4.4（API 19）起的所有版本，幾乎所有 Android 裝置都能執行**。把手機放著，連續不間斷地錄，全程不錄影。下面依使用時會遇到的痛點，列出做法與實作位置（路徑相對於 `app/src/main/java/com/surveillance/audio/`）。
+
+- **舊手機裝不了** — `minSdk 19`、multidex（API 19 沒有原生 multidex，相依函式庫加總會超過 64K 方法上限）；純 Kotlin／Java，沒有原生程式碼，不綁處理器架構；相依函式庫刻意選用仍支援 API 19 的版本（`app/build.gradle`）。API 19／20 的音訊編碼走專用的 MediaCodec 緩衝區路徑（`encoder/AacAudioEncoder.kt`）；4.4 沒有資料夾選擇器，備份改複製到固定的公開資料夾。
+- **背景錄音被系統停掉** — 前台服務（`foregroundServiceType="microphone"`）加 `PARTIAL_WAKE_LOCK`（`AudioRecorderService.kt`）。廠商 ROM 仍可能悄悄結束程序，所以錄音期間每 15 分鐘由 WorkManager 喚醒看門狗，比對持久化旗標（應該在錄）和服務實際狀態，不一致就重啟；系統不讓背景重啟（Android 12 起的背景啟動限制、14 起的麥克風前台服務限制）時，改發通知，點一下繼續（`RecordingWatchdogWorker.kt`）。這是補救機制，不是保證：被深度休眠的 App，連看門狗也可能被延後。
+- **想讓它常駐** — 第一次使用時請你把本 App 加入電池最佳化白名單（只問一次，`MainActivity.kt`），並內建 9 家廠牌的「自啟動」「後台運行」設定指引（`OemPowerGuide.kt`）。開機自啟動（選用，預設關閉）接 `BOOT_COMPLETED` 與部分廠牌的 QUICKBOOT；Android 14 起系統不讓背景啟動麥克風時，改發通知，點一下繼續（`BootReceiver.kt`）。
+- **被打斷，漏掉最後一段** — 依時長切段存檔（`recorder/ChunkedAudioRecorder.kt`）；來電、電量過低、App 被滑掉、服務被系統回收時，當下那一段先存好。
+- **想在區網即時聽** — 手機內建 NanoHTTPD 小型伺服器，提供 `http://手機IP:埠/live.aac?token=…`；權杖每次啟動重新產生，只接受本機、區網與私有位址的連線（`streaming/AudioStreamingServer.kt`）。
+- **備份不能弄丟唯一一份** — 只在不計量的 Wi-Fi 備份：WorkManager 的 `UNMETERED` 條件不等於 Wi-Fi（乙太網路或被判定為不計量的行動網路也會通過），所以 Worker 內再確認一次連線型態；正在錄的檔案不傳（ADTS 還沒寫完）。重試記帳把「失敗」和「延後」分開，沒有嘗試傳輸的延後（非 Wi-Fi、檔案還在錄）不算失敗，另設寬鬆上限，所以一直連不上 Wi-Fi 不會被當成失敗而放棄備份（`upload/AudioUploadWorker.kt`、`upload/BackupRetryPolicy.kt`）。
+- **錄音被自動清掉** — 預設存在音樂資料夾，不自動刪、不循環覆蓋；自動清理只作用於 App 私有暫存區（預設 30 天、2 GB，可選永不刪除），而且尚未備份完的檔案不會被清理（`StorageManager.kt`）。
 
 ## 功能
 
