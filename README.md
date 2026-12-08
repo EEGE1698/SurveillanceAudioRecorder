@@ -1,7 +1,67 @@
 # SurveillanceAudioRecorder
 
-Android (Kotlin) audio-only recording app: background long-form recording, chunked files, live streaming playback, Wi-Fi backup through the Storage Access Framework.
+### 手機長時間錄音：只錄聲音、切段存檔，被中斷也先把當下那一段存好
 
-- Main tree: v21 (versionName 1.0.21, git-structured export, newest). v21 merges the 1.0.18 line (real-device-verified stability fixes) into the v20 line; build and verification notes are in `CLAUDE.md`.
-- `archive/`: packaged releases v2 – v13 (merged), src-r5 and the fixed build.
-- `docs/`: an external review note (`review-deepseek.txt`) covering a StorageManager cleanup issue — check whether it is fixed in v18 before treating it as current.
+![android](https://img.shields.io/badge/Android-4.4%2B-3ddc84) ![target](https://img.shields.io/badge/target%20SDK-34-555) ![kotlin](https://img.shields.io/badge/Kotlin-app-7f52ff) ![version](https://img.shields.io/badge/version-1.0.21-2ea44f)
+
+**[功能](#功能)** · **[系統需求](#系統需求)** · **[取得與安裝](#取得與安裝)** · **[已知限制](#已知限制)** · **[文件](#文件)**
+
+---
+
+## 介紹
+
+一支只用麥克風的 Android 錄音 App，做給「放著錄一整天」的情境：在背景長時間錄音，依時長切成一個個檔案；來電、低電量、App 被滑掉、服務被系統回收的時候，先把當下那一段安全存好再停。全程不錄影。
+
+## 功能
+
+- **切段存檔** — 每 1、5、10、15、30、60 分鐘切一個檔；位元率 16k～256k，採樣率與單聲道可調。
+- **中斷保護** — 來電、低電量、App 被滑掉、服務被系統回收，當下的分段都先落地。
+- **看門狗** — 錄音期間每 15 分鐘檢查一次：手機廠商的系統有沒有悄悄把錄音殺掉；殺掉了就嘗試重新啟動，系統不讓重啟時改發通知，點一下就能繼續。
+- **區網即時收聽** — 手機內建小型伺服器，在同一個區網用 `http://手機IP:埠/live.aac?token=…` 收聽。權杖每次啟動重新產生，而且只接受本機、區網與私有位址的連線，公開網路連進來的會被擋下。
+- **Wi-Fi 備份** — 連上 Wi-Fi 才把新錄音複製到你選的資料夾（Google Drive、OneDrive、Dropbox 或本機任一資料夾，只要那個 App 支援 Android 的儲存空間存取框架）；行動網路不傳，不需要 API 金鑰。
+- **重點擷取** — 按一下，把剛才那一段聲音另存成獨立檔案。
+- **藍牙耳機麥克風** — 可選藍牙當收音來源，連線斷掉會自動降級。
+- **通話錄音（選用）** — 需要 Shizuku；另有無障礙服務備援，只用來讓系統在通話中保留本 App 的麥克風錄音，不讀取畫面內容。
+- **檔名與改名** — 檔名由類型、日期、時間、場次碼、段號、自訂名稱組成，順序自己調；錄音列表裡可以改單一檔案的名字，輸入時就會告訴你哪裡不能用。
+- **廠牌省電設定引導** — 內建小米、華為、OPPO、vivo、Samsung、OnePlus、realme、Honor、ASUS 的設定指引。
+- **儲存位置自己選** — 音樂資料夾、自訂資料夾或 App 私有三選一；你指定的位置，程式不會自動刪檔。
+
+## 系統需求
+
+| 項目 | 需求 | 備註 |
+|---|---|---|
+| Android | 4.4（API 19）以上 | 目標版本 Android 14（API 34）；Android 14 起的麥克風前台服務型別已處理 |
+| 權限 | 麥克風 | Android 13 以上要允許通知；建議把本 App 設成不受電池最佳化限制 |
+| 其他權限 | 網路、Wi-Fi 狀態、開機啟動、讀取電話狀態、藍牙連線 | 分別給區網收聽與備份、開機自動恢復、來電中斷保護、藍牙耳機用 |
+| 通話錄音 | Android 11（API 30）以上，且要有 Shizuku | Shizuku 的函式庫只在 API 30 以上才會載入 |
+| 從原始碼建置 | JDK 17、Android SDK 34（platform 34 與 build-tools 34.0.0） | 附 Gradle Wrapper；JDK 21 搭 Gradle 8.2 不能用 |
+
+## 取得與安裝
+
+這個 repo 沒有放 APK，要自己建置：
+
+```sh
+# 專案根目錄放 local.properties：sdk.dir=<Android SDK 路徑>
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+也可以用 Android Studio 開專案後 `Build → Build APK(s)`。Release 版要自備簽章。完整步驟與每項設定在哪裡：[BUILD_README.md](BUILD_README.md)。
+
+## 已知限制
+
+- **區網收聽是明文 HTTP**：權杖與聲音在區網裡可以被監聽，不要在公共 Wi-Fi 上開。
+- 各家廠牌對背景錄音的限制差很多，沒有辦法保證每支手機都能一整天不被系統停掉；請照 App 裡的省電設定引導操作。
+- 備份只在連上不計量的 Wi-Fi 時進行。
+- 錄到別人的聲音（尤其是通話）時，各地法律規定不同，使用前請先確認。
+
+## 文件
+
+| 想知道 | 看這份 |
+|---|---|
+| 怎麼建置、設定在哪、逐輪修正紀錄 | [BUILD_README.md](BUILD_README.md) |
+| 建置指令、交付前檢查、已知的坑 | [CLAUDE.md](CLAUDE.md) |
+| 驗證用的測試與模擬 | [`verify/`](verify) |
+| 舊版壓縮檔（v2–v13、src-r5） | [`archive/`](archive) |
+| 外部審查筆記（內容是否還成立，要對照目前版本） | [`docs/review-deepseek.txt`](docs/review-deepseek.txt) |
+| 第三方授權（Shizuku API、scrcpy） | [`app/src/main/assets/THIRD_PARTY_NOTICES.txt`](app/src/main/assets/THIRD_PARTY_NOTICES.txt) |
